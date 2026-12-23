@@ -139,7 +139,7 @@ app.get('/openapi.json',async(req,reply)=>{
 app.get('/v1/models',{preHandler:apiGuard},async()=>({
   object:'list',
   data:[...new Set(publicApiChannels().map(c=>c.routeName).filter(Boolean))].map(id=>({
-    id,object:'model',created:0,owned_by:'xiaoyu-writing-desk',
+    id,object:'model',created:0,owned_by:'xiaoyu-workspace',
   })),
 }));
 
