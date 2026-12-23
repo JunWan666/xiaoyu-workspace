@@ -1,12 +1,17 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue';
+import {useRoute} from 'vue-router';
 import { BookOpen, Braces, Check, Copy, Download, Play, ShieldCheck, Wifi } from 'lucide-vue-next';
 import WorkspacePage from '../WorkspacePage.vue';
 import { copyText } from '../ui.js';
 
 const props=defineProps({workspace:Object});
 const w=props.workspace;
-const spec=ref(null),error=ref(''),loading=ref(true),selected=ref('POST /v1/chat/completions');
+defineEmits(['close']);
+const spec=ref(null),error=ref(''),loading=ref(true);
+const route=useRoute();
+const endpoints={'GET /v1/models':'models','POST /api/v1/rewrite':'rewrite','POST /api/v1/rewrite/batch':'batch'};
+const link=key=>endpoints[key]?'/api-docs/'+endpoints[key]:'/api-docs';
 const requestBody=ref(''),responseBody=ref(''),responseStatus=ref(''),apiKey=ref(''),running=ref(false),language=ref('curl');
 const base=computed(()=>spec.value?.servers?.[0]?.url||window.location.origin);
 const methods=['GET','POST','PUT','DELETE','PATCH'];
@@ -18,7 +23,8 @@ const operations=computed(()=>{
   }
   return out;
 });
-const active=computed(()=>operations.value.find(x=>x.key===selected.value)||operations.value[0]);
+const active=computed(()=>operations.value.find(x=>link(x.key)===route.path.replace(/\/$/,''))||operations.value[0]);
+defineExpose({busy:running});
 const trustedNoKey=computed(()=>active.value?.operation.security?.length===0);
 const keyRequired=computed(()=>active.value?.operation.security?.every(s=>s.bearerApiKey)&&!trustedNoKey.value);
 function resolveSchema(schema){
@@ -108,7 +114,7 @@ onMounted(loadSpec);
 </script>
 
 <template>
-  <WorkspacePage title="API 文档" :busy="running">
+  <WorkspacePage title="API 文档" :busy="running" @back="$emit('close')">
     <template #actions>
       <a class="openapi-link" href="/openapi.json" target="_blank" rel="noreferrer"><Download/>OpenAPI JSON</a>
       <button class="secondary" @click="copyOpenApi"><Copy/>复制地址</button>
@@ -132,8 +138,8 @@ onMounted(loadSpec);
           <label v-else class="api-key"><ShieldCheck/><span><b>访问凭证</b><small>填写工作台提供的 API Key，程序会自动加上 Bearer 前缀。</small><input v-model="apiKey" type="password" autocomplete="off" :placeholder="keyRequired?'请输入 API Key':'本机默认可留空'" aria-label="API Key"/></span></label>
           <section v-for="[group,items] in groups" :key="group">
             <h3>{{group}}</h3>
-            <button v-for="item in items" :key="item.key" class="endpoint-link" :class="{active:selected===item.key}"
-              @click="selected=item.key"><span :class="['verb',methodClass(item.method)]">{{item.method}}</span><code>{{item.path}}</code></button>
+            <button v-for="item in items" :key="item.key" class="endpoint-link" :class="{active:active===item}"
+              @click="$router.push(link(item.key))"><span :class="['verb',methodClass(item.method)]">{{item.method}}</span><code>{{item.path}}</code></button>
           </section>
           <details class="remote-help">
             <summary><Wifi/>局域网调用 API</summary>

@@ -3,6 +3,7 @@ import {selectGroup,creationConcurrency,rewriteAlias} from '../../shared/channel
 import {migrateSegmentPreferences} from './migrateWorkspace.js';
 import {formatModes,formatRules} from '../../shared/format-options.js';
 import { computed, onMounted, onUnmounted, ref, watch, toRefs } from 'vue';
+import {useRoute,useRouter} from 'vue-router';
 import { useEditorPreferences } from './useEditorPreferences.js';
 import { api, remoteDesk, locked } from './api.js';
 import { notify } from './ui.js';
@@ -35,8 +36,9 @@ export function useWorkspace() {
   const outlineFirst = ref(cache.outlineFirst === true);
   const extra = ref(cache.extra || ''), strip = ref(Boolean(cache.strip));
   const channels = ref([]), channelId = rewriteAlias, presets = ref([]);
-  const load=ref(null), channelTab=ref('rewrite');
-  const page = ref(''), modal = ref(''), ready = ref(false), pending = ref(false), running = ref(false);
+  const route=useRoute(),router=useRouter();
+  const page=computed(()=>route.name==='editor'?'':route.name);
+  const load=ref(null), modal = ref(''), ready = ref(false), pending = ref(false), running = ref(false);
   const streamed = ref(''), error = ref(''), info = ref(null), elapsed = ref(0);
   const preview = ref(''), progress = ref(null), sourceEnd = ref(null), previewEnd = ref(null);
   const cursor = computed(() => previewEnd.value ?? sourceEnd.value ?? (running.value ? progress.value?.firstOffset : null));
@@ -193,7 +195,7 @@ export function useWorkspace() {
       }
       else if (v.humanize.intensity) intensity.value = v.humanize.intensity;
     }
-    page.value = '';
+    router.push('/');
   }
   function useResult() {
     if (!result.value || !canReplace()) return;
@@ -367,7 +369,7 @@ export function useWorkspace() {
     } finally { pending.value = false; }
   }
   function stop() { if(!paragraphRun.value?.saving)controller?.abort(); }
-  return { remoteDesk,preferences,preferencesSaved,inactive,checkModel,load,channelTab,generalChannels,format,rules,writing,markChanges,displayOutput, clearOutput, rewriteSettings, segmented, segmentEnabled, segmentStrength, segmentFixedPrompt, segmentSafeFallback, doc, draft, title, source, result, versions, output, dirty, report, reportOnly, readingReport, importReport, removeReport, channelId, channels, channel,
+  return { remoteDesk,preferences,preferencesSaved,inactive,checkModel,load,ready,generalChannels,format,rules,writing,markChanges,displayOutput, clearOutput, rewriteSettings, segmented, segmentEnabled, segmentStrength, segmentFixedPrompt, segmentSafeFallback, doc, draft, title, source, result, versions, output, dirty, report, reportOnly, readingReport, importReport, removeReport, channelId, channels, channel,
     page, modal, genre, strip, extra, intensity, compact, retryLight, outlineFirst, concurrency, creationSlots, disableThinking, estimateMode, preset, presets, busy, pending, running, info, error, elapsed, cached, cursor, previewTail, progress,
     number, loadChannels, reset, openDocument, useResult, ensureSource, save, run, stop, decideParagraph, rewriteParagraph, paragraphRun, paragraphPreview };
 }

@@ -1,5 +1,6 @@
 <script setup>
 import {computed,ref} from 'vue';
+import {useRoute,useRouter} from 'vue-router';
 import {Monitor,FileDiff,Wifi,Check,RotateCcw,Minus,Plus,Eye,ArrowDownUp,Type,ChartNoAxesColumn,LetterText,ChevronRight} from 'lucide-vue-next';
 import WorkspacePage from '../WorkspacePage.vue';
 import NetworkSettings from './NetworkSettings.vue';
@@ -10,7 +11,9 @@ import {notify} from '../ui.js';
 const {workspace:w}=defineProps({workspace:Object});
 defineEmits(['close']);
 const prefs=w.preferences;
-const section=ref('editor'),network=ref(null);
+const route=useRoute(),router=useRouter();
+const section=computed(()=>route.params.section||'editor'),network=ref(null);
+function selectSection(key){router.push(key==='editor'?'/settings':'/settings/'+key);}
 const categories=[
   ['editor','编辑器',Monitor,'显示、并发与跟随'],
   ['result','改写与报告',FileDiff,'修订、排版与扫描'],
@@ -68,7 +71,7 @@ function reset(){
         <div class="links">
           <div class="category-title">设置分类</div>
           <button v-for="[key,name,icon,hint] in categories" :key="key" :aria-label="name"
-            :aria-pressed="section===key" aria-controls="settings-content" :disabled="busy" @click="section=key">
+            :aria-pressed="section===key" aria-controls="settings-content" :disabled="busy" @click="selectSection(key)">
             <component :is="icon"/>
             <span>{{name}}<small>{{hint}}</small></span>
             <ChevronRight class="chevron" v-if="section===key" aria-hidden="true"/>
@@ -76,7 +79,7 @@ function reset(){
         </div>
       </nav>
       <div class="settings-content" id="settings-content">
-      <div class="panel" v-if="section!=='network'">
+      <div class="panel" v-if="groups[section]">
         <div class="settings-list">
           <section v-for="[title,icon,items] in groups[section]" :key="title" :aria-label="title">
             <h2><component :is="icon"/>{{title}}</h2>

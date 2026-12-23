@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onUnmounted, ref, watch } from 'vue';
+import {useRoute,useRouter} from 'vue-router';
 import { Plus, Pencil, Trash2, Radio, Star, Cpu, LoaderCircle, CheckCircle2, CircleAlert, Server } from 'lucide-vue-next';
 import { api } from '../api.js';
 import { notify } from '../ui.js';
@@ -9,7 +10,8 @@ import SwitchSetting from './SwitchSetting.vue';
 import ModelPicker from './ModelPicker.vue';
 
 const {workspace:w}=defineProps({workspace:Object});
-const purpose=computed(()=>w.channelTab==='general'?'general':'rewrite');
+const route=useRoute(),router=useRouter();
+const purpose=computed(()=>route.params.purpose==='general'?'general':'rewrite');
 const rewrite=computed(()=>purpose.value==='rewrite');
 // 保持渠道的添加顺序。首选只影响请求调度，不能让开关在点击后换到另一张卡片上。
 const rows=computed(()=>w.channels.filter(c=>c.purpose===purpose.value));
@@ -23,7 +25,8 @@ const loadOf=c=>w.load?.channels.find(s=>s.id===c.id);
 const enabledCount=computed(()=>rows.value.filter(c=>c.enabled).length);
 const capacity=computed(()=>rows.value.reduce((n,c)=>n+(c.enabled?c.maxConcurrency:0),0));
 const inUse=computed(()=>rows.value.reduce((n,c)=>n+(c.enabled?(loadOf(c)?.active??0):0),0));
-function switchTab(p){w.channelTab=p;}
+const tabPath=p=>p==='general'?'/channels/general':'/channels';
+function switchTab(p){router.push(tabPath(p));}
 const form = ref(null), busy = ref(false), tests = ref({}), testing = ref('');
 const pending=ref(null);
 const switching=c=>pending.value?.id===c.id && pending.value.enabled!==undefined;
@@ -41,7 +44,12 @@ function activity(c){
   return load.active>=c.maxConcurrency?'满载':load.active?'处理中':'空闲';
 }
 const emit=defineEmits(['close']);
-function back(){if(form.value)form.value=null;else emit('close');}
+function back(){
+  if(!form.value)return emit('close');
+  const list=tabPath(purpose.value);
+  if(window.history.state?.back===list)router.back();
+  else router.replace(list);
+}
 defineExpose({busy,back});
 const models = ref(null), listError = ref(''), result = ref(null);
 const optionsOpen = ref(false);
@@ -98,13 +106,24 @@ watch([() => form.value?.model, () => form.value?.temperature, () => form.value?
 onUnmounted(resetList);
 
 function edit(c) {
+  router.push({name:'channels',params:{purpose:purpose.value,form:c?'edit':'new',id:c?.id||''}});
+}
+watch(()=>route.path,()=>{
+  if(route.name!=='channels')return;
+  if(!route.params.form){form.value=null;return;}
+  const c=route.params.form==='edit'?w.channels.find(item=>item.id===route.params.id):null;
+  if(route.params.form==='edit'&&(!c||c.purpose!==purpose.value)){
+    notify('渠道已变更，请重新选择',true);
+    router.replace(tabPath(purpose.value));
+    return;
+  }
   resetList();
   optionsOpen.value = c?.temperature != null || c?.maxTokens != null;
   form.value = c ? { ...c, apiKey: '' } : {
     name:'',model:'',baseUrl:rewrite.value?'':'http://localhost:11434/v1',apiKey:'',
     isDefault:!enabledCount.value,purpose:purpose.value,enabled:true,maxConcurrency:rewrite.value?4:2,
   };
-}
+},{immediate:true});
 function draft() {
   const { id, baseUrl, apiKey, model, temperature, maxTokens } = form.value;
   return { id, baseUrl: normalize(baseUrl), apiKey: apiKey.trim(), model: model.trim(),
@@ -156,9 +175,10 @@ async function save() {
     if (data.id && !data.apiKey) delete data.apiKey;
     const updated = await api.saveChannel(data);
     await w.loadChannels();
-    w.channelTab=updated.purpose;
     delete tests.value[updated.id];
-    form.value = null;
+    busy.value=false;
+    if(updated.purpose===purpose.value)back();
+    else router.replace(tabPath(updated.purpose));
     notify('已保存渠道');
   } catch(e){notify(e.message,true);} finally { busy.value = false; }
 }
@@ -254,7 +274,7 @@ async function test(id) {
           title="向选中的模型发送一条简短的测试消息" @click="testDraft">
           <LoaderCircle v-if="probing" class="rotating" /><Radio v-else />{{ probing ? '测试中…' : '测试模型' }}
         </button>
-        <button class="secondary" type="button" :disabled="busy" @click="form = null">返回</button>
+        <button class="secondary" type="button" :disabled="busy" @click="back">返回</button>
         <button class="primary" :disabled="busy || probing || fetching || !form.model.trim() || !form.name">保存渠道</button>
       </footer>
     </form>

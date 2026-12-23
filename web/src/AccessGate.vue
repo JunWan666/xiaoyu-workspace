@@ -3,6 +3,7 @@ import {ref,onMounted} from 'vue';
 import {LockKeyhole,ArrowRight,RefreshCw} from 'lucide-vue-next';
 import {api,remoteDesk,locked} from './api.js';
 import App from './App.vue';
+import {ownerOnly,router} from './router.js';
 
 const ready=ref(false),enabled=ref(false),busy=ref(false),code=ref(''),error=ref('');
 async function connect(login=false){
@@ -13,6 +14,7 @@ async function connect(login=false){
     const access=await api.access();
     remoteDesk.value=!access.local;
     enabled.value=access.enabled;
+    if(access.authenticated&&remoteDesk.value&&ownerOnly(router.currentRoute.value))await router.replace('/');
     locked.value=!access.authenticated;
     if(!locked.value){ready.value=true;code.value='';}
   }catch(e){error.value=e.message==='Failed to fetch'?'无法连接工作台，请检查网络连接。':e.message;}

@@ -2,6 +2,7 @@
 import {computed,ref,shallowRef,watch,onActivated,onUnmounted,nextTick} from 'vue';
 import {BookOpenCheck,Copy,FileInput,ScanText,Square,Check,ArrowRight,FileDiff,Activity,Clock3,ListChecks,MapPin,CheckCircle2,Settings2,CheckCheck,Trash2,Undo2,RefreshCw} from 'lucide-vue-next';
 import {api} from '../api.js';
+import {useRouter} from 'vue-router';
 import LineNumbers from './LineNumbers.vue';
 import {textareaSelection} from '../linkedScroll.js';
 import {checks} from '../../../shared/proofread.js';
@@ -230,7 +231,8 @@ async function accept(index=-1){
   }
 }
 function stop(){controller?.abort();}
-function configure(){w.channelTab='general';w.page='channels';}
+const router=useRouter();
+function configure(){router.push('/channels/general');}
 </script>
 
 <template>

@@ -27,7 +27,7 @@ const stepHint=(step,i)=>'第 '+(i+1)+' 档 · '+step.label+'。'+description(st
       <small v-if="w.load?.rewrite?.waiting">等待 {{w.load.rewrite.waiting}}</small>
     </div>
     <small v-else-if="w.remoteDesk">请在工作台本机添加改写渠道</small>
-    <button v-else class="secondary" :disabled="w.busy" @click="w.channelTab='rewrite';w.page='channels'"><Plus/>添加改写渠道</button>
+    <button v-else class="secondary" :disabled="w.busy" @click="$router.push('/channels')"><Plus/>添加改写渠道</button>
 
     <div class="intensity" @keydown.esc="help=false">
       <button type="button" class="strength-summary" aria-label="改写强度说明" :aria-expanded="help"

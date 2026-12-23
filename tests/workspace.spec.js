@@ -1601,6 +1601,82 @@ test('折叠导航与窄屏下右侧设置可切换类型、滚动、取消和�
   }
 });
 
+test('页面地址支持深链接、刷新、前进后退和子菜单定位',async({page,request})=>{
+  const btn=name=>page.getByRole('button',{name,exact:true});
+  const path=target=>expect(page).toHaveURL(origin+target);
+  const active=name=>expect(btn(name)).toHaveAttribute('aria-current','page');
+  for(const [name,target] of [['文章创作','/'],['文章校对','/proofread'],['批量改写','/batch'],['文档历史','/documents'],
+    ['报告对比','/reports'],['渠道管理','/channels'],['API 文档','/api-docs'],['设置','/settings']]){
+    await expect(btn(name)).toHaveAttribute('href',target);
+  }
+  await btn('文章校对').click();
+  await path('/proofread');
+  const draft=page.getByRole('textbox',{name:'待校对稿',exact:true});
+  await draft.fill('保留校对稿');
+  await btn('设置').click();
+  await btn('局域网访问').click();
+  await path('/settings/network');
+  await expect(page.getByRole('switch',{name:'允许局域网访问'})).toBeEnabled();
+  await btn('改写与报告').click();
+  await path('/settings/result');
+  await page.goBack();
+  await path('/settings/network');
+  await expect(btn('局域网访问')).toHaveAttribute('aria-pressed','true');
+  await page.goBack();
+  await path('/settings');
+  await page.goBack();
+  await active('文章校对');
+  await expect(draft).toHaveValue('保留校对稿');
+  await page.goForward();
+  await active('设置');
+  await page.goForward();
+  await page.reload();
+  await expect(btn('局域网访问')).toHaveAttribute('aria-pressed','true');
+  await btn('渠道管理').click();
+  await btn('通用渠道').click();
+  await path('/channels/general');
+  await btn('新增渠道').click();
+  await path('/channels/general/new');
+  await page.reload();
+  await expect(page.getByLabel('渠道用途')).toHaveValue('general');
+  await page.goBack();
+  await expect(btn('通用渠道')).toHaveAttribute('aria-pressed','true');
+  await page.goForward();
+  await expect(page.getByLabel('渠道用途')).toHaveValue('general');
+  await btn('返回').click();
+  await path('/channels/general');
+  await btn('改写渠道').click();
+  await page.locator('.channel-list article').first().getByRole('button',{name:'编辑',exact:true}).click();
+  await expect(page).toHaveURL(/\/channels\/rewrite\/edit\/[^/]+$/);
+  await page.reload();
+  await expect(page.getByRole('heading',{name:'编辑渠道'})).toBeVisible();
+  await btn('API 文档').click();
+  await page.locator('.endpoint-link').filter({hasText:'/api/v1/rewrite/batch'}).click();
+  await path('/api-docs/batch');
+  await page.reload();
+  await expect(page.locator('.operation-head')).toContainText('/api/v1/rewrite/batch');
+  await btn('返回创作').click();
+  await path('/');
+  await page.goBack();
+  await active('API 文档');
+  const doc=await (await request.post(origin+'/api/docs',{data:{title:'历史页面定位用例',text:'回到版本列表。'}})).json();
+  try{
+    await btn('文档历史').click();
+    await page.locator('.doc-link').filter({hasText:'历史页面定位用例'}).click();
+    await path('/documents/'+doc.id);
+    await page.reload();
+    await expect(btn('打开版本')).toBeVisible();
+    await page.goBack();
+    await path('/documents');
+    await expect(page.getByRole('searchbox')).toBeVisible();
+    await page.goForward();
+    await expect(btn('打开版本')).toBeVisible();
+  }finally{await request.delete(origin+'/api/docs/'+doc.id);}
+  await page.goto(origin+'/unknown-page');
+  await path('/');
+  await active('文章创作');
+});
+
 test('主导航直接切换页面，保留工作区和批量列表，不重复标题和编辑器操作',async({page})=>{
   const button=name=>page.getByRole('button',{name,exact:true});
   const left=page.getByRole('textbox',{name:'原文'});
@@ -1719,6 +1795,8 @@ test('设置页沿用旧偏好，刷新后应用到预览与改写，并保留�
   await toggle('显示删除内容').uncheck();
   await page.getByLabel('默认结果视图').selectOption({label:'净稿'});
   await page.reload();
+  await expect(btn('改写与报告')).toHaveAttribute('aria-pressed','true');
+  await btn('返回创作').click();
   const left=page.getByRole('textbox',{name:'原文'});
   await expect(left).toHaveValue(source);
   await expect(left).toHaveCSS('font-size','19px');
@@ -1876,6 +1954,8 @@ test('改写渠道读取 llama-server 槽位，保存 64 路并发并验证实�
     expect((await (await change(128)).json()).maxConcurrency).toBe(128);
     await change(64);
     await page.reload();
+    await expect(btn('渠道管理')).toHaveAttribute('aria-current','page');
+    await btn('返回创作').click();
     await expect(page.locator('.choice')).toContainText('/68 路');
     const text=Array.from({length:75},(_,n)=>'第'+(n+1)+'段用来验证分配顺序，原来的句子。').join('\n');
     const job=request.post(origin+'/api/v1/rewrite',{data:{text,format:'text'}});
@@ -1914,6 +1994,8 @@ test('文章创作默认顺序请求，自定义与自动并发在刷新后生�
   const limit=page.getByLabel('每篇并发上限');
   await limit.fill('2');
   await page.reload();
+  await expect(limit).toHaveValue('2');
+  await click('返回创作');
   await expect(page.locator('.status-line')).toContainText('自定义并发 · 最多 2 路');
   await run(2,'V3');
   await click('设置');
@@ -2077,6 +2159,9 @@ test('局域网登录后可用创作、校对，退出后重新显示访问码�
   await btn('进入工作台').click();
   await expect(btn('文章创作')).toBeVisible();
   await expect(btn('渠道管理')).toHaveCount(0);
+  await page.goto(origin+'/channels/general');
+  await expect(page).toHaveURL(origin+'/');
+  await expect(btn('渠道管理')).toHaveCount(0);
   await btn('文章校对').click();
   await expect(page.getByRole('textbox',{name:'待校对稿'})).toBeVisible();
   await btn('设置').click();
@@ -2223,6 +2308,8 @@ test('多机改写共用并发，使用部署别名并保留重写顺序和单�
     await expect(page.getByRole('switch',{name:'启用 第二台'})).toHaveAttribute('aria-checked','false');
     await expect.poll(async()=>(await (await request.get(endpoint+'/status')).json()).rewrite.capacity).toBe(4);
     await page.reload();
+    await expect(page.getByRole('switch',{name:'启用 第二台'})).toHaveAttribute('aria-checked','false');
+    await page.getByRole('button',{name:'返回创作'}).click();
     await expect(page.locator('.choice')).toContainText('1 台');
   }finally{await request.delete(endpoint+'/'+extra.id);}
 });
@@ -2391,6 +2478,9 @@ test('校对流式显示正在思考和逐条建议，行号持续可见，停�
   const status=page.getByLabel('校对请求状态');
   await expect(status).toContainText('模型正在思考');
   await expect(status).toContainText('正在接收建议');
+  await page.evaluate(()=>window.history.back());
+  await expect(page.getByText('当前任务正在进行，请完成或停止后再切换页面')).toBeVisible();
+  await expect(page).toHaveURL(origin+'/proofread');
   await expect(status).toContainText('已接收');
   await expect(status).toContainText(/\d+ (毫秒|秒)/);
   await expect(status).not.toContainText('未收到新数据');

@@ -13,10 +13,10 @@ const sections = [
 const mini=ref(false);
 try{mini.value=localStorage.getItem('xiaoyu:sidebar')==='mini';}catch{}
 watch(mini,v=>{try{localStorage.setItem('xiaoyu:sidebar',v?'mini':'full');}catch{}});
-function open(id){
-  if(id==='channels')w.channelTab='rewrite';
-  w.page = id;
-  if(!id)emit('home');
+async function open(event,id,navigate){
+  if(w.busy){event.preventDefault();return;}
+  await navigate(event);
+  if(!id&&!w.page)emit('home');
 }
 </script>
 <template>
@@ -25,13 +25,15 @@ function open(id){
     <nav aria-label="主导航">
       <section v-for="[name,links] in sections" :key="name">
         <small>{{name}}</small>
-        <button v-for="[id,title,icon] in links" :key="id" v-show="!w.remoteDesk||id!=='channels'"
-          :title="id==='reports'?'对比两份检测报告':title"
-          :aria-label="title"
-          :aria-current="w.page===id?'page':undefined" :disabled="w.busy" @click="open(id)">
-          <component :is="icon"/>
-          <span>{{title}}</span>
-        </button>
+        <RouterLink v-for="[id,title,icon] in links" :key="id" :to="{name:id||'editor',params:{}}" custom v-slot="{href,navigate}">
+          <a v-if="!w.remoteDesk||id!=='channels'" :href="href" role="button"
+            :title="id==='reports'?'对比两份检测报告':title" :aria-label="title"
+            :aria-current="w.page===id?'page':undefined" :aria-disabled="w.busy"
+            @click="open($event,id,navigate)" @keydown.space.prevent="$event.currentTarget.click()">
+            <component :is="icon"/>
+            <span>{{title}}</span>
+          </a>
+        </RouterLink>
       </section>
     </nav>
     <button class="collapse" :title="mini?'展开菜单':'收起菜单'" :aria-label="mini?'展开菜单':'收起菜单'" @click="mini=!mini">
@@ -46,14 +48,17 @@ aside{width:178px;display:flex;flex-direction:column;flex:none;background:#fff;b
 section{display:grid;gap:5px;padding:17px 0}
 section+section{border-top:1px solid #edf0f1}
 small{padding:0 12px 6px;font-size:12px;color:#82939e}
-button{min-height:43px;gap:12px;justify-content:flex-start;padding:8px 13px;border-radius:10px;color:#485e6b;font-size:14px}
-button svg{width:18px;height:18px}
-button[aria-current]{background:#e5f6f1;color:#047863;font-weight:650}
+a,button{display:flex;align-items:center;min-height:43px;gap:12px;justify-content:flex-start;padding:8px 13px;border-radius:10px;color:#485e6b;font-size:14px;text-decoration:none}
+a:hover{color:var(--accent);background:#eff6f4}
+a:focus-visible{outline:3px solid #80d5c5;outline-offset:2px}
+a[aria-disabled=true]{opacity:.49;cursor:default}
+a svg,button svg{width:18px;height:18px}
+a[aria-current]{background:#e5f6f1;color:#047863;font-weight:650}
 .collapse{margin-top:auto;width:100%;color:#647784}
 .mini{width:68px;padding-inline:10px}
-.mini button,.mini .identity{justify-content:center;padding-inline:0}
+.mini a,.mini button,.mini .identity{justify-content:center;padding-inline:0}
 .mini span,.mini b,.mini small{display:none}
 @media(max-width:1480px){aside:not(.mini){width:156px;padding-inline:9px}.identity{padding-left:5px}.identity b{font-size:16px}}
-@media(max-width:1190px){aside:not(.mini){width:62px;padding-inline:7px}aside button,aside .identity{justify-content:center;padding-inline:0}aside span,aside b,aside small,.collapse{display:none}}
-@media(max-width:760px){aside,aside:not(.mini),aside.mini{position:static;border:0;border-bottom:1px solid var(--line);width:100%;height:50px;padding:4px 8px;overflow:visible;display:flex;align-items:center;flex-direction:row}.identity{min-height:0;margin-right:6px}.identity img{width:28px;height:28px}nav,section{display:flex;align-items:center;justify-content:space-around;flex:1;gap:1px;padding:0}section+section{border:0;flex:2}section:first-child,section:last-child{flex:3}aside button{min-height:36px;min-width:30px;flex:1}.identity b{display:none}}
+@media(max-width:1190px){aside:not(.mini){width:62px;padding-inline:7px}aside a,aside button,aside .identity{justify-content:center;padding-inline:0}aside span,aside b,aside small,.collapse{display:none}}
+@media(max-width:760px){aside,aside:not(.mini),aside.mini{position:static;border:0;border-bottom:1px solid var(--line);width:100%;height:50px;padding:4px 8px;overflow:visible;display:flex;align-items:center;flex-direction:row}.identity{min-height:0;margin-right:6px}.identity img{width:28px;height:28px}nav,section{display:flex;align-items:center;justify-content:space-around;flex:1;gap:1px;padding:0}section+section{border:0;flex:2}section:first-child,section:last-child{flex:3}aside a{min-height:36px;min-width:30px;flex:1}.identity b{display:none}}
 </style>

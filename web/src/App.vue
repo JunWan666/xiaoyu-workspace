@@ -1,6 +1,6 @@
 <script setup>
 import Sidebar from './Sidebar.vue';
-import SettingsView from './views/SettingsView.vue';
+import {useRouter} from 'vue-router';
 import RewriteSettings from './views/RewriteSettings.vue';
 import {formatModes} from '../../shared/format-options.js';
 import {writingTypes} from '../../shared/writing-options.js';
@@ -18,17 +18,11 @@ import { useWorkspace } from './useWorkspace.js';
 import { notify, notice, count, copyText, genreName, scoreText } from './ui.js';
 import { minorEditPercent, supportsOutline, batchLimit } from '../../shared/rewrite.js';
 import { resolveWritingType } from '../../server/core/genre.js';
-import ProofreadView from './views/ProofreadView.vue';
-import BatchView from './views/BatchView.vue';
-import ChannelsView from './views/ChannelsView.vue';
-import ApiDocsView from './views/ApiDocsView.vue';
-import DocsView from './views/DocsView.vue';
 import HumanizePanel from './views/HumanizePanel.vue';
 import DocDetailView from './views/DocDetailView.vue';
 import ScanPanel from './views/ScanPanel.vue';
 import RevisionView from './views/RevisionView.vue';
 import { api } from './api.js';
-import ReportCompare from './views/ReportCompare.vue';
 import ReportBar from './views/ReportBar.vue';
 import ParagraphReview from './views/ParagraphReview.vue';
 import ParagraphCursor from './views/ParagraphCursor.vue';
@@ -52,13 +46,22 @@ const choices=ref(null),typeBar=ref(),settingEdge=ref();
 const settingsOpen=computed(()=>w.modal==='settings');
 const settingsPanel=ref(),settingsDraft=ref(null);
 watch(()=>w.rules,()=>{settingsDraft.value=null;});
-const pages={batch:BatchView,docs:DocsView,reports:ReportCompare,proofread:ProofreadView,channels:ChannelsView,api:ApiDocsView,preferences:SettingsView};
+const router=useRouter();
 const currentPage=ref();
 const proofSource=ref(0);
-function openProof(){proofSource.value++;w.page='proofread';}
+function openProof(){proofSource.value++;router.push('/proofread');}
 const pageLocked=computed(()=>!!currentPage.value?.busy);
+const removeGuard=router.beforeEach(()=>{
+  if(w.running||w.pending||pageLocked.value){
+    notify('当前任务正在进行，请完成或停止后再切换页面');
+    return false;
+  }
+  if(settingsOpen.value)collapseSettings();
+  else if(w.modal)w.modal='';
+});
+onUnmounted(removeGuard);
 function backToEditor(){
-  w.page='';
+  router.push('/');
 }
 function handlePageKey(event){
   if(w.page && event.key==='Escape' && !event.defaultPrevented && !event.isComposing && !pageLocked.value){
@@ -506,7 +509,7 @@ function choose(value) {
             <div class="mode-menu">
               <button v-for="m in formatModes" :key="m.id" :disabled="w.busy" @click="changeFormat(m.id)" :aria-pressed="w.format===m.id"><Check v-if="m.id===w.format"/>{{m.label}}</button>
               <button :disabled="w.busy" aria-haspopup="dialog" title="在右侧调整当前类型的设置" @click="configureRules"><PanelRightOpen/>{{profile.name}}设置…</button>
-              <button :disabled="w.busy" @click="choices.open=false; w.page='batch'"><Documents/>文档改写</button>
+              <button :disabled="w.busy" @click="choices.open=false; router.push('/batch')"><Documents/>文档改写</button>
             </div>
           </details>
           </div>
@@ -576,7 +579,7 @@ function choose(value) {
         </div>
         <div v-else-if="retained.length" class="message">第 {{ retained.join('、') }} 段的格式未通过校验，已保留原文。</div>
         <div v-if="w.dirty && w.result" class="message">原文已修改，右侧仍是上一次的结果。</div>
-        <div v-if="w.error" role="alert" class="message error"><CircleAlert />{{ w.error }}<button v-if="w.inactive&&!w.remoteDesk" @click="w.channelTab='rewrite';w.page='channels'">打开渠道管理</button><button class="icon" aria-label="关闭提示" @click="w.error = ''"><X /></button></div>
+        <div v-if="w.error" role="alert" class="message error"><CircleAlert />{{ w.error }}<button v-if="w.inactive&&!w.remoteDesk" @click="router.push('/channels')">打开渠道管理</button><button class="icon" aria-label="关闭提示" @click="w.error = ''"><X /></button></div>
         <div class="editor result-editor" :aria-busy="!!w.paragraphRun">
           <RevisionView ref="revisions" :paragraph-running="!!w.paragraphRun" :following="following" @pause="pause" @scroll="scrollResult" @rendered="rendered" v-if="!clean && (!isEmpty || w.output)" :source="revisionSource" :output="w.displayOutput" @mouseup="pickParagraph" @keyup="pickParagraph" @touchend.passive="touchPick"
             :show-deletions="showDeletions"
@@ -630,9 +633,11 @@ function choose(value) {
       <span v-if="status" :title="status"><CheckCircle2 v-if="!w.running" />{{ status }}</span>
     </div>
   </main>
-      <KeepAlive include="BatchView,ProofreadView">
-        <component v-if="w.page" :key="w.page" :is="pages[w.page]" ref="currentPage" :workspace="w" v-bind="w.page==='proofread'?{sourceTicket:proofSource}:{}" @close="backToEditor"/>
-      </KeepAlive>
+      <RouterView v-slot="{Component}">
+        <KeepAlive include="BatchView,ProofreadView">
+          <component v-if="w.page&&w.ready" :key="w.page" :is="Component" ref="currentPage" :workspace="w" v-bind="w.page==='proofread'?{sourceTicket:proofSource}:{}" @close="backToEditor"/>
+        </KeepAlive>
+      </RouterView>
     </div>
   </div>
 
