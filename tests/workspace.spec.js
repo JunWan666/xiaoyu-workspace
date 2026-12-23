@@ -1691,10 +1691,10 @@ test('页面地址支持深链接、刷新、前进后退和子菜单定位',asy
   await page.reload();
   await expect(page.getByRole('heading',{name:'编辑渠道'})).toBeVisible();
   await btn('API 文档').click();
-  await page.locator('.endpoint-link').filter({hasText:'/api/v1/rewrite/batch'}).click();
+  await page.locator('.endpoint-link').filter({hasText:'同步批量改写'}).click();
   await path('/api-docs/batch');
   await page.reload();
-  await expect(page.locator('.operation-head')).toContainText('/api/v1/rewrite/batch');
+  await expect(page.locator('.doc-path')).toContainText('/api/v1/rewrite/batch');
   await btn('返回创作').click();
   await path('/');
   await page.goBack();
@@ -2373,10 +2373,329 @@ test('OpenAI Chat Completions 与单篇、批量改写 API 可用，文档页能
   const apiPage=page.getByRole('main',{name:'API 文档'});
   await expect(apiPage).toContainText('OpenAI 兼容接口');
   await expect(apiPage).toContainText('/api/v1/rewrite/batch');
-  await expect(apiPage).toContainText('messages[].role');
+  await apiPage.locator('.endpoint-link').filter({hasText:'聊天补全'}).click();
+  await expect(apiPage.locator('[title="messages[].role"]')).toBeVisible();
   await expect(page.getByRole('link',{name:'OpenAPI JSON'})).toHaveAttribute('href','/openapi.json');
 });
 
+test('API 文档首页列出所有操作，目录、文档和调试标签支持搜索与独立导航',async({page,request},info)=>{
+  const all=page.locator('.endpoint-link');
+  const btn=name=>page.getByRole('button',{name,exact:true});
+  const search=page.getByLabel('搜索接口');
+  const spec=await (await request.get(origin+'/openapi.json')).json();
+  const endpoints=Object.entries(spec.paths).flatMap(([path,entry])=>Object.keys(entry).map(m=>m.toUpperCase()+' '+path));
+  const sent=[];
+  page.on('request',req=>{if(req.url().startsWith(origin+'/api/v1/rewrite/'))sent.push(req.url());});
+  await page.setViewportSize({width:1366,height:768});
+  await btn('API 文档').click();
+  await expect(all).toHaveCount(endpoints.length);
+  const actual=await page.locator('.operation-row').evaluateAll(rows=>rows.map(el=>el.querySelector('b').textContent+' '+el.querySelector('code').textContent));
+  expect(actual.sort()).toEqual(endpoints.sort());
+  expect(new Set(await all.evaluateAll(rows=>rows.map(el=>el.href))).size).toBe(endpoints.length);
+  await expect(page.locator('.api-detail')).toHaveCount(0);
+  await expect(page.getByRole('combobox',{name:'任务操作'})).toHaveCount(0);
+  const event=all.filter({hasText:'订阅实时进度'}),item=all.filter({hasText:'查询单篇任务'});
+  await expect(event).toBeInViewport({ratio:1});
+  await expect(item).toBeInViewport({ratio:1});
+  await expect(all.last()).toBeInViewport({ratio:1});
+  for(const [width,height] of [[1440,900],[1366,768],[1100,720],[980,768],[768,820],[390,844],[320,760]]){
+    await page.setViewportSize({width,height});
+    const overflow=await page.locator('.api-page,.page-body,.api-heading,.api-main,.api-home,.catalog,.operation-row').evaluateAll(nodes=>nodes.map(el=>el.scrollWidth-el.clientWidth));
+    expect(Math.max(...overflow),'接口总览 '+width).toBeLessThanOrEqual(1);
+    if([1440,1366,390].includes(width))await page.screenshot({path:info.outputPath('overview-'+width+'.png')});
+  }
+  await page.setViewportSize({width:1366,height:768});
+  const group=page.locator('.group-toggle').filter({hasText:'异步改写'});
+  await search.fill('批量');
+  await expect(all).toHaveCount(2);
+  await expect(all.first()).toHaveAttribute('title',/100 篇/);
+  await expect(all.last()).toHaveAttribute('title',/50 篇/);
+  await search.press('Escape');
+  await group.click();
+  await expect(event).toHaveCount(0);
+  await search.fill('get SSE');
+  await expect(all).toHaveCount(1);
+  await event.click();
+  await expect(page).toHaveURL(origin+'/api-docs/tasks/events');
+  await expect(page.locator('.doc-path')).toContainText('/events');
+  await expect(page.locator('.response-example pre')).toContainText('event: progress');
+  await page.reload();
+  await expect(event).toHaveAttribute('aria-current','page');
+  await expect(page.locator('.doc-path')).toBeInViewport();
+  await item.click();
+  await expect(page).toHaveURL(origin+'/api-docs/tasks/item');
+  await expect(page.locator('.tabs .tab')).toHaveCount(2);
+  await btn('调试').click();
+  await page.getByLabel('文章任务 ID',{exact:true}).fill('draft-42');
+  await page.goBack();
+  await expect(event).toHaveAttribute('aria-current','page');
+  await expect(page.locator('.doc-path')).toContainText('/events');
+  await page.goForward();
+  await expect(item).toHaveAttribute('aria-current','page');
+  await expect(page.getByLabel('文章任务 ID',{exact:true})).toHaveValue('draft-42');
+  await btn('关闭查询单篇任务').click();
+  await expect(page).toHaveURL(origin+'/api-docs/tasks/events');
+  await expect(page.locator('.tabs .tab')).toHaveCount(1);
+  await search.fill('/cancel');
+  await search.press('Enter');
+  await expect(page).toHaveURL(origin+'/api-docs/tasks/cancel');
+  await btn('清空搜索').click();
+  await all.filter({hasText:'提交异步任务'}).click();
+  await expect(page.locator('.manual')).toContainText('100 篇');
+  await expect(page.locator('.manual')).toContainText('item_task_id');
+  const taskSpec=spec.paths['/api/v1/rewrite/tasks'].post;
+  const examples=await page.locator('.manual pre').allTextContents();
+  expect(JSON.parse(examples[0])).toEqual(taskSpec.requestBody.content['application/json'].example);
+  expect(JSON.parse(examples[1])).toEqual(taskSpec.responses[202].content['application/json'].example);
+  await page.screenshot({path:info.outputPath('docs-desktop.png')});
+  await btn('展开或收起 items[].settings').first().click();
+  await expect(page.locator('[title="items[].settings.segmentStrength"]')).toBeVisible();
+  await search.fill('字段不存在');
+  await btn('查看全部接口').click();
+  await expect(all).toHaveCount(endpoints.length);
+  await btn('收起接口目录').click();
+  await expect(all).toHaveCount(0);
+  await btn('展开接口目录').click();
+  await expect(all).toHaveCount(endpoints.length);
+  await page.setViewportSize({width:390,height:844});
+  await page.goto(origin+'/api-docs/tasks/item');
+  await expect(page.locator('.doc-path')).toBeInViewport();
+  await page.screenshot({path:info.outputPath('mobile-item.png')});
+  await btn('去调试').click();
+  await expect(page.getByLabel('文章任务 ID',{exact:true})).toBeInViewport();
+  await btn('展开接口目录').click();
+  await event.click();
+  await expect(page.locator('.doc-path')).toContainText('/events');
+  await expect(all).toHaveCount(0);
+  expect(sent).toEqual([]);
+});
+
+test('API 文档批量调试区分示例与实测，100 篇先提示，支持逐篇核对和取消',async({page},info)=>{
+  const btn=name=>page.getByRole('button',{name,exact:true});
+  const editor=page.getByLabel('请求 JSON',{exact:true});
+  const response=page.locator('.response-block');
+  const requests=[];
+  page.on('request',req=>{if(req.url()===origin+'/api/v1/rewrite/batch')requests.push(req);});
+  await page.goto(origin+'/api-docs/batch');
+  await expect(page.locator('.manual')).toContainText('整批结束后一次返回');
+  await page.locator('.batch-guide summary').click();
+  await expect(page.locator('.batch-guide')).toContainText('至少分两批');
+  await expect(page.locator('.batch-guide')).toContainText('saveToHistory: true');
+  await page.locator('.batch-guide summary').click();
+  await btn('调试').click();
+  await expect(response).toContainText('示例数据');
+  await expect(response).toContainText('成功 1 · 失败 1');
+  await expect(btn('实际响应')).toBeDisabled();
+  await btn('展开请求').click();
+  await expect(response).toBeHidden();
+  await page.keyboard.press('Escape');
+  await expect(response).toBeVisible();
+  await expect(page).toHaveURL(origin+'/api-docs/batch');
+  await editor.fill('{');
+  await btn('格式化').click();
+  await expect(page.getByRole('alert')).toContainText('JSON 格式有误');
+  await editor.fill(JSON.stringify({items:Array.from({length:100},(_,i)=>({id:'item-'+i,text:'稿件'}))}));
+  await btn('发送').click();
+  await expect(page.getByRole('alert')).toContainText('当前 100 篇，至少拆成 2 批');
+  expect(requests).toHaveLength(0);
+  await btn('恢复请求示例').click();
+  const keep=page.getByRole('switch',{name:'保存到历史'});
+  await keep.click();
+  expect(JSON.parse(await editor.inputValue()).saveToHistory).toBe(true);
+  await keep.click();
+  await btn('文档').click();
+  await page.getByLabel('查找响应参数').fill('results[].result.text');
+  await expect(page.locator('.param-wrap').last().locator('tbody tr')).toHaveCount(1);
+  await expect(page.locator('.statuses')).toContainText('413');
+  await expect(page.locator('.param-wrap tbody tr').first()).toContainText('items');
+  await btn('调试').click();
+  const items=[{id:'one',text:'这个例子包含原来的句子，测试调试功能。'},{id:'empty',text:''}];
+  await editor.fill(JSON.stringify({items}));
+  await btn('格式化').click();
+  const formatted=await editor.inputValue();
+  await btn('发送').click();
+  await expect(response).toContainText('HTTP 200');
+  await expect(btn('实际响应')).toHaveAttribute('aria-pressed','true');
+  await expect(response).toContainText('成功 1 · 失败 1');
+  await expect(response.locator('.batch-item').first()).toContainText('修改后的句子');
+  await expect(response.locator('.batch-item').last()).toContainText('text 必须是非空字符串');
+  await btn('只看失败').click();
+  await expect(response.locator('.batch-item')).toHaveCount(1);
+  await expect(response.locator('.batch-item')).toContainText('empty');
+  await btn('查看全部').click();
+  await expect(btn('复制 one 的结果')).toBeVisible();
+  await btn('原始 JSON').click();
+  const raw=JSON.parse(await response.locator('pre').textContent());
+  expect(raw.results.map(r=>r.id)).toEqual(['one','empty']);
+  await btn('逐篇查看').click();
+  await btn('响应示例').click();
+  await expect(response).toContainText('article-1');
+  await btn('实际响应').click();
+  await expect(response).toContainText('empty');
+  for(const [width,height] of [[1920,910],[1366,768],[1100,720],[950,800],[760,810],[390,844],[320,760]]){
+    await page.setViewportSize({width,height});
+    const overflow=await page.locator('.api-page,.api-page .page-body,.api-detail,.panel').evaluateAll(nodes=>nodes.map(el=>el.scrollWidth-el.clientWidth));
+    expect(Math.max(...overflow)).toBeLessThanOrEqual(1);
+    if(width>=1280)await expect(btn('发送')).toBeInViewport({ratio:1});
+    if(width===1920||width===390)await page.screenshot({path:info.outputPath('api-batch-'+width+'.png')});
+  }
+  await page.setViewportSize({width:1366,height:768});
+  await page.locator('.endpoint-link').filter({hasText:'模型列表'}).click();
+  await expect(editor).toHaveCount(0);
+  await btn('调试').click();
+  await btn('发送').click();
+  await expect(response.locator('pre')).toContainText('"object": "list"');
+  await page.locator('.endpoint-link').filter({hasText:'批量改写'}).click();
+  await expect(editor).toHaveValue(formatted);
+  await expect(response).toContainText('修改后的句子');
+  await btn('响应头').click();
+  await expect(response.locator('.headers')).toContainText('application/json');
+  await btn('实际响应').click();
+  await editor.fill(JSON.stringify({items:[{id:'cancel',text:'这一篇文章等待取消操作。'}]}));
+  await btn('发送').click();
+  await expect(response).toContainText('正在按顺序处理本批文章');
+  await btn('取消请求').click();
+  await expect(response).toContainText('已取消');
+  await expect(btn('发送')).toBeEnabled();
+});
+
+test('API 文档支持网页任务的单篇查询与实时订阅，停止等待不会停止任务',async({page,request})=>{
+  const btn=name=>page.getByRole('button',{name,exact:true});
+  const path=origin+'/api/batch/tasks';
+  batchReadGate=Promise.withResolvers();
+  const res=await request.post(path,{data:{items:[
+    {text:'原来的句子，第一篇已处理完成。'},{text:'批量查看第二篇，仍在处理的句子。'},
+  ]}});
+  const task=await res.json();
+  try{
+    await page.goto(origin+'/api-docs/tasks');
+    await page.locator('.endpoint-link').filter({hasText:'查询单篇任务'}).click();
+    await btn('调试').click();
+    await page.getByLabel('文章任务 ID',{exact:true}).fill(task.items[0].item_task_id);
+    await expect(btn('复制接口地址')).toHaveAttribute('title','复制 '+origin+'/api/v1/rewrite/tasks/items/'+task.items[0].item_task_id);
+    await btn('发送').click();
+    await expect(page.locator('.response-block pre')).toContainText('修改后的句子');
+    await btn('代码示例').click();
+    await expect(page.locator('.code-sample pre')).toContainText('/items/'+task.items[0].item_task_id);
+    await page.locator('.endpoint-link').filter({hasText:'订阅实时进度'}).click();
+    await btn('调试').click();
+    await expect(page.getByLabel('任务 ID',{exact:true})).toHaveValue(task.task_id);
+    await btn('发送').click();
+    await expect(page.locator('.response-block pre')).toContainText('event: progress');
+    await btn('代码示例').click();
+    await expect(page.locator('.code-sample pre')).toContainText('curl -N -X GET');
+    await btn('停止等待').click();
+    await expect(btn('发送')).toBeEnabled();
+    expect((await (await request.get(path+'/'+task.task_id)).json()).running).toBe(1);
+    await btn('发送').click();
+    await expect(page.locator('.response-block pre')).toContainText('event: progress');
+  }finally{
+    batchReadGate.resolve();
+    batchReadGate=undefined;
+  }
+  await expect(page.locator('.response-block pre')).toContainText('event: done');
+});
+
+test('API 文档异步任务立即返回，离开页面继续执行，可提前取回、重试和取消',async({page,request},info)=>{
+  const btn=name=>page.getByRole('button',{name,exact:true});
+  const editor=page.getByLabel('请求 JSON',{exact:true});
+  const taskPath=origin+'/api/v1/rewrite/tasks';
+  await page.goto(origin+'/api-docs/batch');
+  await btn('调试').click();
+  await editor.fill(JSON.stringify({items:Array.from({length:100},(_,i)=>({id:'doc-'+i,text:'异步文章。'}))}));
+  await btn('发送').click();
+  await btn('改用异步任务').click();
+  await expect(page).toHaveURL(origin+'/api-docs/tasks');
+  await expect(page.getByText('本次 100 / 100 篇')).toBeVisible();
+  const items=[
+    {id:'done',text:'原来的句子，这一段可以提前看。'},
+    {id:'slow',text:'实时速度验证，这一段稍后再返回。'},
+    {id:'invalid',text:''},
+  ];
+  await editor.fill(JSON.stringify({items},null,2));
+  const submit=page.waitForResponse(r=>r.url()===taskPath&&r.request().method()==='POST');
+  await btn('发送').click();
+  const accepted=await submit;
+  expect(accepted.status()).toBe(202);
+  const id=(await accepted.json()).task_id;
+  await expect(page.locator('.tasks')).toContainText(id);
+  await expect(page.locator('.response-foot')).toContainText('HTTP 202');
+  await expect(btn('文档历史')).toBeEnabled();
+  await btn('文档历史').click();
+  await btn('API 文档').click();
+  await page.locator('.endpoint-link').filter({hasText:'异步任务'}).click();
+  await btn('调试').click();
+  await btn('最近任务').click();
+  await page.locator('.history-row').filter({hasText:id}).click();
+  await expect(page.locator('.item-row')).toHaveCount(3);
+  await expect(page.locator('.tasks')).toContainText('部分失败',{timeout:6000});
+  await page.screenshot({path:info.outputPath('tasks-progress.png')});
+  await btn('查看正文').first().click();
+  await expect(page.locator('.tasks')).toContainText('修改后的句子');
+  await btn('代码示例').click();
+  await expect(page.locator('.code-sample pre')).toContainText('/results?id=done');
+  await expect(page.locator('.code-sample pre')).not.toContainText(' -d ');
+  await btn('实际响应').click();
+  await btn('查看进度').click();
+  await page.locator('.tasks').getByRole('button',{name:'重试失败项'}).click();
+  await expect(page.locator('.response-foot')).toContainText('HTTP 202');
+  await expect.poll(async()=> (await (await request.get(taskPath+'/'+id)).json()).items.map(item=>item.attempts)).toEqual([1,1,2]);
+  await btn('新建任务').click();
+  await editor.fill(JSON.stringify({items:[items[0],{id:'cancel',text:'这一篇文章等待取消操作。'}]}));
+  await btn('发送').click();
+  await expect(page.locator('.tasks')).toContainText('成功 1 / 2',{timeout:6000});
+  const current=await page.locator('.id-row code').textContent();
+  await btn('取已完成结果').click();
+  await expect(page.locator('.item-row')).toHaveCount(1);
+  await expect(page.locator('.tasks')).toContainText('修改后的句子');
+  await expect(page.locator('.tasks')).toContainText('执行 1');
+  page.once('dialog',d=>d.accept());
+  await btn('取消此任务').click();
+  await expect(page.locator('.tasks')).toContainText('已取消');
+  const state=await (await request.get(taskPath+'/'+current)).json();
+  expect(state.completed).toBe(1);
+  expect(state.cancelled).toBe(1);
+  await btn('取已完成结果').click();
+  await expect(page.locator('.tasks')).toContainText('修改后的句子');
+  for(const [width,height] of [[1440,900],[1280,720],[390,844],[320,720]]){
+    await page.setViewportSize({width,height});
+    const overflow=await page.locator('.api-page,.api-page .page-body,.api-detail,.panel,.tasks').evaluateAll(nodes=>nodes.map(el=>el.scrollWidth-el.clientWidth));
+    expect(Math.max(...overflow)).toBeLessThanOrEqual(1);
+    if(width===390||width===1440)await page.screenshot({path:info.outputPath('tasks-'+width+'.png')});
+  }
+});
+
+test('API 文档支持聊天流式调试，密钥仅用于请求，示例代码始终使用占位符',async({page})=>{
+  const btn=name=>page.getByRole('button',{name,exact:true});
+  await page.route('**/openapi.json',async route=>{
+    const data=await (await route.fetch()).json();
+    for(const entry of Object.values(data.paths))for(const op of Object.values(entry))op.security=[{bearerApiKey:[]}];
+    await route.fulfill({json:data});
+  });
+  await btn('API 文档').click();
+  await page.locator('.endpoint-link').filter({hasText:'聊天补全'}).click();
+  await btn('调试').click();
+  await btn('发送').click();
+  await expect(page.getByRole('alert')).toContainText('请先填写 API Key');
+  await page.getByLabel('API Key',{exact:true}).fill('mock-secret-for-local-test');
+  await page.getByRole('switch',{name:'流式响应'}).click();
+  await expect(page.locator('.request-editor')).toHaveValue(/"stream": true/);
+  await btn('请求头').click();
+  await expect(page.locator('.request-block .headers')).toContainText('Authorization');
+  await expect(page.locator('.request-block .headers')).not.toContainText('mock-secret-for-local-test');
+  await btn('代码示例').click();
+  const snippet=page.locator('.code-sample pre');
+  for(const language of ['Python','Node.js','Shell']){
+    await btn(language).click();
+    await expect(snippet).toContainText('Bearer YOUR_API_KEY');
+    await expect(snippet).not.toContainText('mock-secret-for-local-test');
+  }
+  const pending=page.waitForRequest(origin+'/v1/chat/completions');
+  await btn('发送').click();
+  expect((await pending).headers().authorization).toBe('Bearer mock-secret-for-local-test');
+  await expect(page.locator('.response-block')).toContainText('HTTP 200');
+  await expect(page.locator('.response-block pre')).toContainText('data: [DONE]');
+});
 test('改写渠道读取 llama-server 槽位，保存 64 路并发并验证实际占用',async({page,request},testInfo)=>{
   const btn=name=>page.getByRole('button',{name,exact:true});
   const endpoint=origin+'/api/channels';
@@ -2584,6 +2903,7 @@ test('可信局域网免密显示管理功能，设置由环境托管，API 示�
       await btn('API 文档').click();
       await expect(page.locator('.server-url')).toContainText(keyed?'调用需填写 API Key':'可信局域网免密调用');
       await expect(page.getByLabel('API Key',{exact:true})).toHaveCount(keyed?1:0);
+      await page.locator('.endpoint-link').filter({hasText:'聊天补全'}).click();
       for(const language of ['Shell','Node.js','Python']){
         await page.getByRole('tablist',{name:'代码语言'}).getByRole('button',{name:language,exact:true}).click();
         const snippet=page.locator('.code-sample pre');
@@ -3094,6 +3414,48 @@ test('小窗口登录、初始化与密钥输入完整可见，切换显隐不�
   await expect(page.getByRole('heading',{name:'创建管理员'})).toBeInViewport({ratio:1});
 });
 
+test('API 文档旧密钥需要原值和密码，禁止自动复制时可临时手动复制',async({page},info)=>{
+  const btn=name=>page.getByRole('button',{name,exact:true});
+  const field=name=>page.getByLabel(name,{exact:true});
+  const fakeKey='temporary-demo-key';
+  await page.addInitScript(()=>Object.defineProperty(navigator,'clipboard',{value:undefined}));
+  await page.route('**/api/access',route=>route.fulfill({json:{local:true,enabled:true,authenticated:true,loginRequired:true}}));
+  await page.route('**/openapi.json',async route=>{
+    const spec=await (await route.fetch()).json();
+    for(const methods of Object.values(spec.paths))for(const op of Object.values(methods))op.security=[{bearerApiKey:[]}];
+    await route.fulfill({json:spec});
+  });
+  let copies=0;
+  await page.route('**/api/access/auth',route=>{
+    if(route.request().method()==='GET')return route.fulfill({json:{enabled:true,apiMode:'account',apiKeyCopyable:false}});
+    const body=route.request().postDataJSON();
+    if(body.action==='copy'&&body.currentPassword==='demo-password'&&body.existingKey===fakeKey){
+      copies++;
+      return route.fulfill({json:{apiKey:fakeKey}});
+    }
+    return route.fulfill({status:401,json:{error:'验证失败'}});
+  });
+  await page.goto(origin+'/api-docs/batch');
+  await btn('复制 API Key').click();
+  await expect(btn('验证并复制')).toBeDisabled();
+  await expect(page.getByRole('dialog')).toContainText('旧版仅保存了密钥校验值');
+  await page.screenshot({path:info.outputPath('key-copy-dialog.png')});
+  await field('原 API Key').fill(fakeKey);
+  await expect(btn('验证并复制')).toBeDisabled();
+  await field('登录密码').fill('demo-password');
+  await btn('验证并复制').click();
+  await expect(field('手动复制 API Key')).toHaveValue(fakeKey);
+  await btn('完成').click();
+  await expect(field('手动复制 API Key')).toHaveCount(0);
+  await btn('复制 API Key').click();
+  await expect(field('原 API Key')).toHaveCount(0);
+  await expect(field('登录密码')).toHaveValue('');
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page).toHaveURL(origin+'/api-docs/batch');
+  expect(copies).toBe(1);
+});
+
 test('无桌面首次初始化需要服务器初始化码，输入一致的密码后创建管理员',async({page},testInfo)=>{
   let created=false;
   await page.route('**/api/access',route=>route.fulfill({json:{
@@ -3217,6 +3579,14 @@ test('登录与安全能创建管理员、改名、改密、重置密钥、退�
   expect(fresh.length).toBeGreaterThanOrEqual(32);
   expect((await models(key)).status()).toBe(401);
   expect((await models(fresh)).status()).toBe(200);
+  await btn('API 文档').click();
+  await expect(input('API Key')).toHaveValue('');
+  await page.locator('.endpoint-link').filter({hasText:'聊天补全'}).click();
+  expect(await copy(nextPassword)).toBe(fresh);
+  await expect(input('API Key')).toHaveValue('');
+  await expect(page.locator('.code-sample pre')).not.toContainText(fresh);
+  expect(await page.evaluate(k=>JSON.stringify(localStorage).includes(k)||JSON.stringify(sessionStorage).includes(k),fresh)).toBe(false);
+  await security();
   await btn('局域网访问').click();
   await expect(page.getByText('已启用登录鉴权',{exact:true})).toBeVisible();
   const share=page.getByRole('switch',{name:'允许局域网访问'});

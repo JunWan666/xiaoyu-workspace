@@ -18,7 +18,7 @@ const routes=[
   {path:'/reports',name:'reports',component:ReportCompare,meta:{title:'报告对比'}},
   {path:'/channels/:purpose(rewrite|general)?/:form(new|edit)?/:id([a-zA-Z0-9_-]+)?',
     name:'channels',component:ChannelsView,meta:{title:'渠道管理'}},
-  {path:'/api-docs/:endpoint(models|rewrite|batch)?',name:'api',component:ApiDocsView,meta:{title:'API 文档'}},
+  {path:'/api-docs/:endpoint(models|chat|rewrite|batch|tasks)?/:action(list|status|item|events|results|cancel|retry)?',name:'api',component:ApiDocsView,meta:{title:'API 文档'}},
   {path:'/settings/:section(result|network|security)?',name:'preferences',component:SettingsView,meta:{title:'设置'}},
   {path:'/:pathMatch(.*)*',redirect:'/'},
 ];
@@ -27,6 +27,7 @@ export function ownerOnly(route){
   return route.name==='channels'||route.name==='tasks'||route.params.section==='security';
 }
 router.beforeEach(to=>{
+  if(to.name==='api'&&to.params.action&&to.params.endpoint!=='tasks')return '/api-docs';
   if(remoteDesk.value&&ownerOnly(to))return {path:'/',replace:true};
   if(to.name==='channels'&&!!to.params.id!==(to.params.form==='edit'))return '/channels';
 });
