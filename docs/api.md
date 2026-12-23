@@ -23,7 +23,7 @@
 
 ## 调用示例
 
-以下示例在本机默认配置下使用 Bash 和 curl。需先配置可用的改写渠道。跨设备调用请把 `BASE` 换成工作台的局域网地址，并在每个请求中加入 `-H "Authorization: Bearer $API_KEY"`。
+以下示例在本机默认配置下使用 Bash 和 curl。需先配置可用的改写渠道。跨设备调用请把 `BASE` 换成工作台的局域网地址。需要密钥时，在每个请求中加入 `-H "Authorization: Bearer $API_KEY"`。
 
 ```bash
 BASE=http://127.0.0.1:5678
@@ -46,6 +46,29 @@ curl "$BASE/api/v1/rewrite/batch" -H 'Content-Type: application/json' \
 聊天接口接受文本 `messages`、`model`、`stream`、`temperature`、`top_p`、`max_tokens`、`presence_penalty`、`frequency_penalty`、`stop` 和 `seed`。它支持一次补全和 SSE 流式输出，不实现函数调用、图像输入、多选项 `n` 或 token 用量估算。若要选择文章体裁、Markdown 保护或批量改写，请使用 `/api/v1/rewrite` 接口。
 
 ## 允许局域网调用 API
+
+### 可信局域网的接口认证
+
+在无桌面 Ubuntu 或 Linux Docker 主机网络下，可用 `HOST=0.0.0.0` 和 `XIAOYU_TRUST_LAN=true` 启用[免密完全管理](deployment.md#可信局域网免密完全管理)。只有 `true` 和 `1` 有效，忽略首尾空白及大小写。默认关闭。
+
+| 配置 | 网页管理 | 回环及私有 IPv4 的程序接口 |
+| --- | --- | --- |
+| 开关关闭 | 保持本机管理与普通访问码模式 | 本机默认免密，其他设备需独立密钥 |
+| 开关开启，未配置 `XIAOYU_API_KEY` | 免登录、完全管理 | 直接调用，无需 Bearer 请求头 |
+| 开关开启，配置了 `XIAOYU_API_KEY` | 仍然免登录、完全管理 | 必须提供正确的 Bearer 密钥，包括本机 |
+
+规则适用于 `/v1/models`、`/v1/chat/completions` 和单篇、批量改写。按客户端地址和部署配置，`/openapi.json` 中各操作的 `security` 会反映实际认证要求。浏览器免密调用请使用同源页面，命令行可以直接请求。
+
+```sh
+curl http://192.168.1.20:5678/v1/models
+curl http://192.168.1.20:5678/api/v1/rewrite \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"请在左侧输入文章，再查看右侧的修改内容。"}'
+```
+
+**仅在完全可信的内网启用，切勿暴露到公网。** 公网来源即使持有密钥也不能调用接口。工作台按真实连接 IP 判断，忽略转发头。避免使用会把公网请求转成私网来源的代理、网关或端口映射。
+
+### 普通访问码模式
 
 默认服务仅监听 `127.0.0.1:5678`。在工作台本机进入「设置 → 局域网访问」，选择网卡并打开开关。网页和 API 会一起使用选中的局域网地址和 5678 端口，无需再次启动服务。
 
@@ -74,6 +97,6 @@ XIAOYU_BIND_ADDRESS=0.0.0.0
 XIAOYU_API_KEY=替换成足够长的随机密钥
 ```
 
-使用 `XIAOYU_LAN_CODE` 开启无桌面环境的网页访问且没有设置 `XIAOYU_API_KEY` 时，服务器会在数据目录中生成独立密钥文件 `data/lan-api.key`。容器内默认路径为 `/workspace/state/data/lan-api.key`。请保护该文件，勿提交到代码库。
+在普通访问码模式下，使用 `XIAOYU_LAN_CODE` 开启网页访问且没有设置 `XIAOYU_API_KEY` 时，服务器会在数据目录中生成独立密钥文件 `data/lan-api.key`。容器内默认路径为 `/workspace/state/data/lan-api.key`。请保护该文件，勿提交到代码库。
 
 可从工作台侧栏的「API 文档」使用在线调试。将 API Key 粘贴到认证框后，页面会把它放进请求头，不会保存到工作台设置。

@@ -31,12 +31,14 @@ import { openApiDocument } from './core/openapi.js';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DIST = path.join(ROOT, 'web', 'dist');
 
-const app = Fastify({ logger: false, bodyLimit: 20 * 1024 * 1024 });
+const app = Fastify({ logger: false, trustProxy:false, bodyLimit: 20 * 1024 * 1024 });
 const lan=installLan(app,{loadConfig,saveConfig,managedLanKey,
+  trustLan:/^(?:1|true)$/i.test(process.env.XIAOYU_TRUST_LAN?.trim() || ''),
   envCode:process.env.XIAOYU_LAN_CODE?.trim(),envKey:process.env.XIAOYU_API_KEY?.trim()});
 
 app.addHook('onRequest',async(req,reply)=>{
   if(!/^\/(?:v1|api\/v1)\//.test(req.url))return;
+  if(lan.trustLan&&!lan.requiresKey(req))return;
   reply.header('access-control-allow-origin','*');
   reply.header('access-control-allow-methods','GET, POST, OPTIONS');
   reply.header('access-control-allow-headers','Authorization, Content-Type');
@@ -51,7 +53,6 @@ function unavailable(reply,id){
   return reply.code(409).send({code:'MODEL_INACTIVE',error:'改写渠道未配置、已停用或用途不符，请在渠道管理中选择可用模型。'});
 }
 const resolveChannel=(cfg,id)=>selectGroup(cfg.channels,'rewrite',id);
-for(const event of ['SIGTERM','SIGINT'])process.once(event,()=>{void app.close();});
 
 // ---------- 段落级 diff（LCS） ----------
 function diffParagraphs(a, b) {
@@ -125,9 +126,10 @@ app.get('/openapi.json',async(req,reply)=>{
   const host=req.headers.host;
   const protocol=req.protocol==='https'?'https':'http';
   const server=host&&/^[a-z0-9.:[\]-]+(?::\d+)?$/i.test(host)?`${protocol}://${host}`:openApiDocument.servers[0].url;
-  const required=!lan.localOwner(req)||!!process.env.XIAOYU_API_KEY?.trim();
-  const paths=required?Object.fromEntries(Object.entries(openApiDocument.paths).map(([path,methods])=>[path,
-    Object.fromEntries(Object.entries(methods).map(([method,op])=>[method,{...op,security:[{bearerApiKey:[]}]}]))
+  const required=lan.requiresKey(req);
+  const security=required?[{bearerApiKey:[]}]:[];
+  const paths=required||lan.trustLan?Object.fromEntries(Object.entries(openApiDocument.paths).map(([path,methods])=>[path,
+    Object.fromEntries(Object.entries(methods).map(([method,op])=>[method,{...op,security}]))
   ])):openApiDocument.paths;
   return reply.header('cache-control','no-store').send({...openApiDocument,paths,servers:[{url:server,description:'当前小鱼写作台服务地址'}]});
 });
@@ -766,7 +768,12 @@ app.setNotFoundHandler((req, reply) => {
   reply.code(404).type('text/html').send('<h3>小鱼写作台</h3><p>API 在跑，前端还没 build（npm run build）或走 vite dev (:5173)。</p>');
 });
 
-const port = Number(process.env.PORT || loadConfig().port || 5678);
-await app.listen({ port, host: process.env.HOST || '127.0.0.1' });
-await lan.start();
-console.log(`[小鱼写作台] http://localhost:${app.server.address().port}`);
+// 测试可以直接注入请求，使用与实际服务相同的路由和访问策略。
+export {app,lan};
+if(import.meta.main ?? (process.argv[1] && path.resolve(process.argv[1])===fileURLToPath(import.meta.url))){
+  for(const event of ['SIGTERM','SIGINT'])process.once(event,()=>{void app.close();});
+  const port = Number(process.env.PORT || loadConfig().port || 5678);
+  await app.listen({ port, host: process.env.HOST || '127.0.0.1' });
+  try{await lan.start();}catch(error){await app.close();throw error;}
+  console.log(`[小鱼写作台] http://localhost:${app.server.address().port}`);
+}

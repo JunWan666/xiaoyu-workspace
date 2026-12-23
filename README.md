@@ -71,6 +71,7 @@ npm start
 - [部署指南](docs/deployment.md) 涵盖 Docker Compose、Ubuntu 模型服务、局域网访问和数据备份。
 - [接口说明](docs/api.md) 提供模型列表、聊天补全、单篇与批量改写示例。启动后可在侧栏「API 文档」在线调试，或下载 [OpenAPI JSON](http://127.0.0.1:5678/openapi.json)。
 - 默认仅本机访问。开启局域网共享后，网页登录使用访问码，程序调用使用独立的 API Key。请仅在可信网络使用 HTTP。
+- 无桌面 Linux 服务器可选择[可信局域网免密完全管理](docs/deployment.md#可信局域网免密完全管理)。默认关闭。启用后所有能连到服务的私有 IPv4 设备都能管理渠道、查看和删除文档。**切勿暴露到公网。**
 
 ## 数据与隐私
 

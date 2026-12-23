@@ -44,7 +44,7 @@
 
 默认使用 GitHub Container Registry 中的 `ghcr.io/junwan666/xiaoyu-workspace:latest`。GitHub Actions 在两种架构上分别构建和启动容器，再发布一个同时包含 `linux/amd64` 和 `linux/arm64` 的镜像清单。运行 Compose 时只拉取镜像，无需本地构建。
 
-桥接网络下，从宿主机访问容器时，请求来源可能是网桥地址。首次部署建议先在 Linux 主机上按 [README](../README.md#docker) 的主机网络方式配置渠道，或将已有服务的配置和数据迁移到下方数据卷。打开网页需在 `.env` 中设置随机的 `XIAOYU_LAN_CODE`，即使宿主机只绑定回环地址。桥接网络下网页登录后可以使用已配置的渠道，管理操作仅允许服务本机回环访问。
+桥接网络下，从宿主机访问容器时，请求来源可能是网桥地址。首次部署建议先在 Linux 主机上按 [README](../README.md#docker) 的主机网络方式配置渠道，或将已有服务的配置和数据迁移到下方数据卷。默认访问码模式下，请在 `.env` 中设置随机的 `XIAOYU_LAN_CODE`，即使宿主机只绑定回环地址。普通登录设备可以使用已配置的渠道，管理操作仅允许服务本机回环访问。完全可信的私网可按下文启用免密管理。
 
 ```sh
 # 首次使用时复制示例并编辑访问设置。已有 .env 时保留原文件。
@@ -59,6 +59,42 @@ docker compose ps
 首次部署默认使用 `xiaoyu-workspace_workspace-state` 数据卷。升级旧部署时，先用 `docker volume ls` 核对原卷名，在 `.env` 中把 `XIAOYU_STATE_VOLUME` 设为该名称。停掉旧实例后再启动新版，保留原卷。若曾设置自定义数据目录、监听地址或访问凭证，请分别迁移到 `XIAOYU_HOME`（Node.js）、`XIAOYU_BIND_ADDRESS`（Compose）和 `XIAOYU_API_KEY`。
 
 ## 局域网打开网页
+
+### 可信局域网免密完全管理
+
+**默认关闭。仅适用于所有设备都可信的家庭或办公内网。切勿将 5678 端口映射到公网。** 任何能以私有 IPv4 地址直连工作台的设备都可以改动渠道配置、使用模型额度、访问全部文档、改名或删除文档。即使为外部 API 设置了密钥，网页管理仍然免密。
+
+例如，在无桌面的 Ubuntu 服务器上，使用 Node.js 启动已构建的工作台。
+
+```sh
+HOST=0.0.0.0 XIAOYU_TRUST_LAN=true npm start
+```
+
+使用 Linux Docker 主机网络时，下面的命令与 Compose 的 `network_mode: host` 使用相同的网络模式。无需再发布端口。
+
+```sh
+docker run -d --name xiaoyu-workspace --restart unless-stopped \
+  --network host -e HOST=0.0.0.0 -e XIAOYU_TRUST_LAN=true \
+  -v xiaoyu-workspace_workspace-state:/workspace/state \
+  ghcr.io/junwan666/xiaoyu-workspace:latest
+```
+
+使用仓库自带的桥接模式 `compose.yaml` 时，先确认网桥保留可信的连接来源，再在 `.env` 中设置下列参数。将示例地址换成宿主机实际内网 IPv4，然后执行 `docker compose pull && docker compose up -d`。
+
+```dotenv
+XIAOYU_BIND_ADDRESS=192.168.1.20
+XIAOYU_TRUST_LAN=true
+```
+
+其他设备访问 `http://192.168.1.20:5678/` 即可直接使用「渠道管理」和「文档历史」。在「设置 → 局域网访问」中可查看当前状态。设置页无法覆盖部署配置。
+
+- 只有 `true` 或 `1` 启用，忽略大小写和首尾空白。只监听回环地址时会拒绝启动，请将 `HOST` 设为服务器局域网地址或 `0.0.0.0`。
+- 开启后优先于 `XIAOYU_LAN_CODE`，不会生成访问码或文件密钥。移除开关并重启或重建容器后，恢复原先的访问码和本机管理策略。
+- 仅按实际连接来源识别回环地址及 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`。不信任 `X-Forwarded-For`。同源校验仍然生效，可用局域网 IP 或内部域名访问。
+- **反向代理、内网穿透或 NAT 可能把外部访问转成来自内网的连接。** 不要通过此类入口向外转发。请用主机防火墙限制来源，隔离访客网络，确保真实来源可辨。HTTP 不加密。
+- 默认允许可信来源免密调用程序接口。如需单独保护 API，设置 `XIAOYU_API_KEY`，详见[接口认证](api.md#可信局域网的接口认证)。
+
+### 普通访问码模式
 
 在运行工作台的电脑上打开 http://127.0.0.1:5678/ ，进入「设置 → 局域网访问」。选择连接手机或其他电脑所在网络的网卡，打开开关。此时网页和 API 都可通过这块网卡的 5678 端口访问。网页登录使用访问码，程序调用使用独立的 API Key。自动生成的凭证仅在创建或重置时显示，离开设置页前请妥善保存。工作台只保存校验值。浏览器登录有效期为 12 小时，重启服务会保留开关和凭证，网页需重新登录。两种凭证可独立重置，关闭开关会使自动生成的凭证失效。网卡地址变更时需在本机重新选择并开启。
 

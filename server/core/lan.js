@@ -21,7 +21,7 @@ export function availableAddresses(interfaces=networkInterfaces()){
   const virtual=row=>Number(/virtual|vmware|vbox|vethernet|docker|^br-|wsl|vpn|tailscale|tun\d/i.test(row.name));
   return choices.sort((a,b)=>virtual(a)-virtual(b));
 }
-function localOwner(req){
+function loopbackOwner(req){
   if(!isLoopbackAddress(req.ip))return false;
   return /^(?:127(?:\.\d{1,3}){3}|localhost|\[::1\])(?::\d+)?$/i.test(req.headers.host||'');
 }
@@ -36,11 +36,15 @@ function closeServer(server){
 }
 
 // 本机管理入口一直保留。只在用户打开开关时，才在选中的网卡上监听同一端口。
-export function installLan(app,{loadConfig,saveConfig,envCode='',envKey='',managedLanKey,interfaces=availableAddresses}){
+export function installLan(app,{loadConfig,saveConfig,envCode='',envKey='',trustLan=false,managedLanKey,interfaces=availableAddresses}){
   const sessions=new Map();
-  const managed=!!envCode;
-  if(managed && Buffer.byteLength(envCode)<16)throw Error('XIAOYU_LAN_CODE 至少需要 16 字节，请使用随机访问码。');
+  const managed=trustLan||!!envCode;
+  if(!trustLan && envCode && Buffer.byteLength(envCode)<16)throw Error('XIAOYU_LAN_CODE 至少需要 16 字节，请使用随机访问码。');
   let address='',hash=null,apiHash=null,listener=null,port,host,error='',updating=false;
+  // 仅使用 Fastify 从真实连接取得的 req.ip。域名和转发头均不能授予权限。
+  const internal=req=>isLoopbackAddress(req.ip)||privateV4(req.ip);
+  const localOwner=req=>trustLan?internal(req):loopbackOwner(req);
+  const requiresKey=req=>!!envKey||!localOwner(req);
   const allowed=req=>!!hash&&privateV4(req.ip)&&(managed||req.raw.socket.localAddress?.replace(/^::ffff:/,'')===address);
   const authorized=req=>{
     const id=sessionId(req);
@@ -50,13 +54,18 @@ export function installLan(app,{loadConfig,saveConfig,envCode='',envKey='',manag
     return false;
   };
   function apiAccess(req){
-    return checkApiAccess({remote:!isLoopbackAddress(req.ip),secret:envKey,
+    const remote=!isLoopbackAddress(req.ip);
+    const privateClient=remote&&privateV4(req.ip);
+    // 普通模式未配置密钥时，沿用 checkApiAccess 的 503。显式密钥也不能开放公网访问。
+    if(remote&&!privateClient&&(trustLan||envKey))return {status:403,message:'Access is limited to loopback and private IPv4 clients.'};
+    return checkApiAccess({remote,secret:envKey,trustedLan:trustLan&&privateClient,
       lanKeyHash:allowed(req)?apiHash:null,authorization:req.headers.authorization});
   }
   function settings(){
     const apiMode=envKey?(Buffer.byteLength(envKey)>=32?'environment':'invalid'):
-      managed?'file':apiHash?'generated':'missing';
-    return {enabled:!!hash,managed,address,port,interfaces:interfaces(),error,apiMode};
+      trustLan?'trusted':managed?'file':apiHash?'generated':'missing';
+    return {enabled:trustLan||!!hash,managed,address,port,interfaces:interfaces(),error,apiMode,
+      ...(trustLan?{trustLan:true}:{})};
   }
   async function bind(ip){
     if(host==='0.0.0.0'||host==='::'||host===ip)return null;
@@ -70,7 +79,9 @@ export function installLan(app,{loadConfig,saveConfig,envCode='',envKey='',manag
   async function start(){
     ({port,address:host}=app.server.address());
     if(managed){
-      if(isLoopbackAddress(host))throw Error('使用 XIAOYU_LAN_CODE 时请同时配置 HOST 为局域网地址或 0.0.0.0。');
+      if(isLoopbackAddress(host))throw Error('使用 '+(trustLan?'XIAOYU_TRUST_LAN':'XIAOYU_LAN_CODE')+' 时请同时配置 HOST 为局域网地址或 0.0.0.0。');
+      // 可信模式优先于访问码，不读取或修改原有登录配置，也不创建文件密钥。
+      if(trustLan)return;
       hash=digest(envCode);
       if(!envKey)apiHash=digest(managedLanKey());
       return;
@@ -89,8 +100,14 @@ export function installLan(app,{loadConfig,saveConfig,envCode='',envKey='',manag
   }
   app.addHook('onClose',async()=>{closeServer(listener);sessions.clear();});
   app.addHook('onRequest',async(req,reply)=>{
-    // 对外接口继续由独立的 Bearer Key 校验。其他设备只能使用已授权的工作台功能。
     const route=req.routeOptions.url||'';
+    if(trustLan){
+      if(!internal(req))return reply.code(403).send({error:'仅允许回环和私有 IPv4 地址访问。'});
+      // 免密时不能让其他站点通过原有的开放 CORS 在浏览器中代发 API 请求。
+      if(!envKey&&/^\/(?:v1|api\/v1)\//.test(req.url)&&!sameOrigin(req)){
+        return reply.code(403).send({error:'可信局域网免密调用仅允许同源网页或直接调用。'});
+      }
+    }
     if(!route.startsWith('/api/')||route.startsWith('/api/v1/'))return;
     reply.header('cache-control','no-store');
     if(req.method!=='GET'&&!sameOrigin(req))return reply.code(403).send({error:'请从工作台页面提交。'});
@@ -107,7 +124,7 @@ export function installLan(app,{loadConfig,saveConfig,envCode='',envKey='',manag
   });
   app.get('/api/access',async req=>{
     const local=localOwner(req);
-    return {local,enabled:local?!!hash:allowed(req),authenticated:local||(allowed(req)&&authorized(req))};
+    return {local,enabled:local?trustLan||!!hash:allowed(req),authenticated:local||(allowed(req)&&authorized(req))};
   });
   app.post('/api/access/login',{bodyLimit:1024},async(req,reply)=>{
     const code=req.body?.code;
@@ -162,5 +179,5 @@ export function installLan(app,{loadConfig,saveConfig,envCode='',envKey='',manag
       return reply.code(500).send({error:e.code==='EADDRINUSE'?'该地址的端口已被占用，请选择其他网卡。':'无法保存局域网设置，请检查网卡和目录权限。'});
     }finally{updating=false;}
   });
-  return {start,localOwner,apiAccess};
+  return {start,localOwner,apiAccess,trustLan,requiresKey};
 }

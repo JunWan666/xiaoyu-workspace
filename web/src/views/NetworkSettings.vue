@@ -9,6 +9,7 @@ const apiKey=ref(''),showKey=ref(false);
 const locationHost=location.host;
 const pending=ref(false),error=ref(''),copied=ref('');
 const enabled=computed(()=>!!network.value?.enabled);
+const trusted=computed(()=>network.value?.trustLan===true);
 const url=computed(()=>remoteDesk.value||network.value?.managed?location.origin+'/':
   address.value?'http://'+address.value+':'+network.value.port+'/':'');
 const apiMode=computed(()=>network.value?.apiMode);
@@ -54,8 +55,9 @@ onMounted(()=>update('load'));
     <section>
       <div class="section-head">
         <div class="icon-tile"><Wifi/></div>
-        <div class="grow"><h2>{{remoteDesk?'已连接到工作台':'允许局域网访问'}}</h2>
-          <p>{{remoteDesk?'此设备已通过访问码登录。':network?.managed?'由部署环境控制，请在服务器上修改。':enabled?'网页和 API 使用同一端口，凭证各自独立。':'开启后，同一网络的设备可登录网页或调用 API。'}}</p>
+        <div class="grow"><h2>{{trusted?'可信局域网免密完全管理':remoteDesk?'已连接到工作台':'允许局域网访问'}}</h2>
+          <p v-if="trusted">已由服务器环境变量 XIAOYU_TRUST_LAN 开启。关闭此模式需修改部署配置并重启。</p>
+          <p v-else>{{remoteDesk?'此设备已通过访问码登录。':network?.managed?'由部署环境控制，请在服务器上修改。':enabled?'网页和 API 使用同一端口，凭证各自独立。':'开启后，同一网络的设备可登录网页或调用 API。'}}</p>
         </div>
         <button v-if="!remoteDesk" role="switch" aria-label="允许局域网访问" class="switch" :aria-checked="enabled"
           :disabled="pending||!network||network.managed||(!enabled&&!address)" @click="update(enabled?'disable':'enable')"><i/></button>
@@ -63,6 +65,15 @@ onMounted(()=>update('load'));
       <div v-if="remoteDesk" class="details">
         <div class="meta"><Monitor/>{{locationHost}}</div>
         <button class="secondary" :disabled="pending" @click="logout"><LogOut/>退出登录</button>
+      </div>
+      <div v-else-if="trusted" class="details">
+        <h3><Monitor/>网页免密访问</h3>
+        <label for="trusted-url">当前工作台地址</label>
+        <div class="field">
+          <input id="trusted-url" readonly :value="url" @click="$event.target.select()">
+          <button class="secondary" @click="copy('url')"><Check v-if="copied==='url'"/><Copy v-else/>复制地址</button>
+        </div>
+        <p class="warning">能连接此服务的私网设备均可管理渠道、查看全部历史、改名或删除文档。请限制可访问的设备，切勿暴露到公网。</p>
       </div>
       <div class="details" v-else-if="network&&!network.managed">
         <template v-if="!enabled">
@@ -106,6 +117,7 @@ onMounted(()=>update('load'));
           <button class="secondary" @click="copy('v1')"><Check v-if="copied==='v1'"/><Copy v-else/>复制 Base URL</button>
         </div>
         <p v-if="remoteDesk">请向工作台本机获取 API Key，网页访问码仅用于登录。</p>
+        <p v-else-if="apiMode==='trusted'">当前未设置 API Key，可信局域网设备可直接调用 API。</p>
         <p v-else-if="apiMode==='environment'">使用服务器配置的 XIAOYU_API_KEY。密钥由部署环境管理。</p>
         <p v-else-if="apiMode==='invalid'" class="warning">API 未开放。请把 XIAOYU_API_KEY 更新为至少 32 字节的随机密钥。</p>
         <p v-else-if="apiMode==='file'">密钥由服务器管理，保存在数据目录的 data/lan-api.key。</p>
@@ -128,8 +140,10 @@ onMounted(()=>update('load'));
     </section>
     <aside>
       <h3><ShieldCheck/>连接说明</h3>
-      <div><KeyRound/><p><b>用访问码登录</b>同一网络的手机或电脑在浏览器打开地址，输入访问码。登录有效期为 12 小时。</p></div>
-      <div><Braces/><p><b>程序调用</b>将 API Key 填入 OpenAI 客户端，或在请求头中使用 <code>Authorization: Bearer &lt;API Key&gt;</code>。</p></div>
+      <div v-if="trusted"><KeyRound/><p><b>全部管理权限</b>回环和私有 IPv4 设备可直接管理工作台。此模式下网页访问码不生效。</p></div>
+      <div v-else><KeyRound/><p><b>用访问码登录</b>同一网络的手机或电脑在浏览器打开地址，输入访问码。登录有效期为 12 小时。</p></div>
+      <div v-if="apiMode==='trusted'"><Braces/><p><b>程序免密调用</b>如需对程序调用单独认证，在服务器设置 XIAOYU_API_KEY 并重启。网页仍可免密管理。</p></div>
+      <div v-else><Braces/><p><b>程序调用</b>将 API Key 填入 OpenAI 客户端，或在请求头中使用 <code>Authorization: Bearer &lt;API Key&gt;</code>。</p></div>
       <ul v-if="enabled||remoteDesk" aria-label="局域网 API 地址">
         <li v-for="[name,path] in endpoints" :key="path">
           <button :title="'复制 '+url+path" :aria-label="'复制'+name+'地址'" @click="copy(path)">
@@ -138,8 +152,8 @@ onMounted(()=>update('load'));
           </button>
         </li>
       </ul>
-      <div><BookOpen/><p><b>共享文档历史和模型</b>登录设备可以查看历史、保存版本、改写和校对。仅本机可以管理渠道、删除文档和更改访问设置。</p></div>
-      <div><KeySquare/><p><b>仅在可信网络使用</b>HTTP 连接未加密。网页和 API 共用模型额度，请妥善保管两种凭证。</p></div>
+      <div v-if="!trusted"><BookOpen/><p><b>共享文档历史和模型</b>登录设备可以查看历史、保存版本、改写和校对。仅本机可以管理渠道、删除文档和更改访问设置。</p></div>
+      <div><KeySquare/><p><b>仅在可信网络使用</b>HTTP 连接未加密。{{trusted?'代理或网关可能使外部请求看起来来自内网，请勿通过它们转发公网流量。':'网页和 API 共用模型额度，请妥善保管两种凭证。'}}</p></div>
     </aside>
   </div>
 </template>

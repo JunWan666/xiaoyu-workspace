@@ -3,8 +3,148 @@ import assert from 'node:assert/strict';
 import {checkApiAccess,isLoopbackAddress} from '../server/core/api-access.js';
 import {openApiDocument} from '../server/core/openapi.js';
 import Fastify from 'fastify';
+import {mkdtempSync,rmSync,existsSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {availableAddresses,installLan} from '../server/core/lan.js';
 import {readServerSlots} from '../server/core/llm.js';
+
+// 从正式入口注册路由，临时目录隔离文档和渠道。使用 Fastify 注入连接地址，不对外监听。
+test('可信局域网开关对工作台与外部接口使用同一来源边界',async t=>{
+  const home=mkdtempSync(join(tmpdir(),'xiaoyu-access-'));
+  const variables=['XIAOYU_HOME','XIAOYU_TRUST_LAN','XIAOYU_API_KEY','XIAOYU_LAN_CODE'];
+  const previous=variables.map(name=>[name,process.env[name]]);
+  t.after(()=>{
+    for(const [name,value] of previous){
+      if(value===undefined)delete process.env[name];else process.env[name]=value;
+    }
+    rmSync(home,{recursive:true,force:true});
+  });
+  process.env.XIAOYU_HOME=home;
+  const key='test-only-api-key-for-lan-checks-12345';
+  const host='desk.home:5678';
+  const privateIP='192.168.10.11';
+  const publicIP='203.0.113.7';
+  let instance=0;
+  async function create(t,flag,{secret='',code='',bind='0.0.0.0'}={}){
+    if(flag===undefined)delete process.env.XIAOYU_TRUST_LAN;
+    else process.env.XIAOYU_TRUST_LAN=flag;
+    process.env.XIAOYU_API_KEY=secret;
+    process.env.XIAOYU_LAN_CODE=code;
+    const {app,lan}=await import('../server/index.js?access='+ ++instance);
+    t.after(()=>app.close());
+    t.mock.method(app.server,'address',()=>({port:5678,address:bind}));
+    await lan.start();
+    return (url,{ip=privateIP,method='GET',headers={},payload}={})=>app.inject({
+      url,method,remoteAddress:ip,headers:{host,...headers},payload,
+    });
+  }
+  const bearer={authorization:'Bearer '+key};
+  const owner={local:true,enabled:true,authenticated:true};
+  const checkSpec=async(call,required)=>{
+    const spec=(await call('/openapi.json')).json();
+    assert.equal(spec.servers[0].url,'http://'+host);
+    for(const methods of Object.values(spec.paths)){
+      for(const operation of Object.values(methods)){
+        assert.deepEqual(operation.security,required?[{bearerApiKey:[]}]:[]);
+      }
+    }
+  };
+  await t.test('未设置、空值和非白名单值仍要求授权',async t=>{
+    for(const flag of [undefined,'','0','no','yes','false','on','true1','  01 ']){
+      const call=await create(t,flag);
+      const access=await call('/api/access',{headers:{'x-forwarded-for':'127.0.0.1'}});
+      assert.deepEqual(access.json(),{local:false,enabled:false,authenticated:false});
+      assert.equal((await call('/api/channels')).statusCode,403);
+      assert.equal((await call('/v1/models')).statusCode,503);
+      assert.equal((await call('/api/access',{ip:'127.0.0.1',headers:{host:'127.0.0.1:5678'}})).json().local,true);
+      await checkSpec(call,true);
+    }
+    const call=await create(t,'off',{secret:key});
+    assert.equal((await call('/v1/models',{headers:bearer})).statusCode,200);
+    assert.equal((await call('/v1/models',{ip:publicIP,headers:bearer})).statusCode,403);
+  });
+  await t.test('只绑定回环时拒绝启动，开关优先于网页登录码，支持多种内网地址',async t=>{
+    for(const bind of ['127.0.0.1','::1','::ffff:127.0.0.1']){
+      await assert.rejects(create(t,'true',{bind}),/XIAOYU_TRUST_LAN.*HOST/);
+    }
+    const call=await create(t,' TrUe ',{code:'unused'});
+    for(const ip of ['10.2.3.4','172.16.0.1','172.31.255.254',privateIP,'::ffff:192.168.1.20','127.0.0.1','::1']){
+      const res=await call('/api/access',{ip,headers:{'x-forwarded-for':publicIP}});
+      assert.deepEqual(res.json(),owner);
+      assert.equal((await call('/v1/models',{ip})).statusCode,200);
+    }
+    assert.deepEqual((await call('/api/access',{headers:{host:'192.168.10.32:5678'}})).json(),owner);
+    const settings=(await call('/api/access/settings')).json();
+    assert.equal(settings.trustLan,true);
+    assert.equal(settings.enabled,true);
+    assert.equal(settings.managed,true);
+    assert.equal(settings.apiMode,'trusted');
+    assert.equal((await call('/api/access/settings',{method:'PUT',payload:{enabled:false}})).statusCode,409);
+    assert.equal((await call('/api/access/login',{method:'POST',payload:{code:'unused'}})).statusCode,401);
+    assert.ok(!existsSync(join(home,'data','lan-api.key')));
+    await checkSpec(call,false);
+  });
+  await t.test('免密管理渠道、探活、文档操作与改写，跨站写入被拒绝',async t=>{
+    const call=await create(t,' 1 ');
+    t.mock.method(globalThis,'fetch',async(url,options)=>{
+      assert.equal(new URL(url).hostname,'mock.service');
+      if(url.endsWith('/props'))return Response.json({total_slots:8});
+      const body=JSON.parse(options.body);
+      if(!body.stream)return Response.json({choices:[{message:{content:'OK'}}]});
+      const content=body.messages.at(-1).content;
+      return new Response('data: '+JSON.stringify({choices:[{delta:{content},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n');
+    });
+    const write=(url,payload,method='POST')=>call(url,{method,payload,headers:{origin:'http://'+host}});
+    const channel={name:'测试渠道',baseUrl:'http://mock.service/v1',purpose:'rewrite',model:'demo',maxConcurrency:4};
+    for(const headers of [{origin:'https://other.example'},{'sec-fetch-site':'cross-site'}]){
+      assert.equal((await call('/api/channels',{method:'POST',payload:channel,headers})).statusCode,403);
+      assert.equal((await call('/api/v1/rewrite',{method:'POST',payload:{text:'测试'},headers})).statusCode,403);
+    }
+    const created=await write('/api/channels',channel);
+    assert.equal(created.statusCode,200);
+    const id=created.json().id;
+    assert.equal((await call('/api/channels')).json()[0].id,id);
+    assert.equal((await write('/api/channels/'+id,{maxConcurrency:8},'PUT')).json().maxConcurrency,8);
+    assert.equal((await write('/api/channels/slots',channel)).json().slots,8);
+    assert.equal((await write('/api/channels/test',channel)).json().ok,true);
+    const models=await call('/v1/models');
+    assert.equal(models.json().data[0].id,'rewrite');
+    assert.equal(models.headers['access-control-allow-origin'],undefined);
+    const text='在浏览器里打开工作台，检查当前渠道状态。';
+    assert.equal((await write('/api/v1/rewrite',{text})).json().text,text);
+    assert.equal((await write('/api/v1/rewrite/batch',{items:[{text}]})).json().results[0].ok,true);
+    assert.equal((await write('/v1/chat/completions',{model:'rewrite',messages:[{role:'user',content:text}]})).json().object,'chat.completion');
+    const doc=(await write('/api/docs',{text})).json();
+    assert.equal((await write('/api/docs/'+doc.id,{title:'新名称'},'PATCH')).json().title,'新名称');
+    assert.equal((await call('/api/docs/'+doc.id,{method:'DELETE'})).statusCode,200);
+    assert.equal((await call('/api/channels/'+id,{method:'DELETE'})).statusCode,200);
+  });
+  await t.test('显式 API 密钥优先，管理界面仍免登录，公网及非私有 IPv4 始终拒绝',async t=>{
+    for(const secret of ['',key]){
+      const call=await create(t,'true',{secret});
+      assert.deepEqual((await call('/api/access')).json(),owner);
+      assert.equal((await call('/api/channels')).statusCode,200);
+      assert.equal((await call('/api/access/settings')).json().apiMode,secret?'environment':'trusted');
+      await checkSpec(call,!!secret);
+      if(secret){
+        for(const ip of [privateIP,'::1']){
+          assert.equal((await call('/v1/models',{ip})).statusCode,401);
+          assert.equal((await call('/v1/models',{ip,headers:{authorization:'Bearer wrong'}})).statusCode,401);
+          assert.equal((await call('/v1/models',{ip,headers:bearer})).statusCode,200);
+          assert.equal((await call('/api/v1/rewrite',{ip,method:'POST',payload:{text:'测试'}})).statusCode,401);
+        }
+      }
+      for(const ip of [publicIP,'::ffff:203.0.113.7','172.32.0.1','100.64.0.1','169.254.1.1','fd00::1','2001:db8::1']){
+        const headers={...bearer,'x-forwarded-for':privateIP,host:'127.0.0.1:5678'};
+        for(const url of ['/','/api/access','/api/channels','/api/access/settings','/v1/models','/openapi.json']){
+          assert.equal((await call(url,{ip,headers})).statusCode,403,ip+' '+url);
+        }
+        assert.equal((await call('/api/v1/rewrite',{ip,headers,method:'POST',payload:{text:'测试'}})).statusCode,403);
+      }
+    }
+  });
+});
 
 test('局域网网卡只列出私网 IPv4 且物理网卡在前',()=>{
   const ipv4=address=>({family:'IPv4',address});

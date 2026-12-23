@@ -10,6 +10,7 @@ services:
       - workspace-state:/workspace/state
     environment:
       HOST: 0.0.0.0
+      XIAOYU_TRUST_LAN: ${XIAOYU_TRUST_LAN:-}
       XIAOYU_LAN_CODE: ${XIAOYU_LAN_CODE:-}
       XIAOYU_API_KEY: ${XIAOYU_API_KEY:-}
 volumes:

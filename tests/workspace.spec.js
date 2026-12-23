@@ -169,7 +169,7 @@ test.beforeAll(async () => {
   await once(mock, 'listening');
   const baseUrl = 'http://127.0.0.1:' + mock.address().port;
   writeFileSync(join(home,'config.json'),JSON.stringify({ channels:[{ name:'测试渠道', model:'mock-segmented-alias',purpose:'rewrite',maxConcurrency:4, baseUrl, id:'local', isDefault:true }] }));
-  server = spawn(process.execPath, ['server/index.js'], { windowsHide:true, env:{...process.env, XIAOYU_HOME:home, XIAOYU_API_KEY:'', XIAOYU_LAN_CODE:'', PORT:'0', HOST:'127.0.0.1'} });
+  server = spawn(process.execPath, ['server/index.js'], { windowsHide:true, env:{...process.env, XIAOYU_HOME:home, XIAOYU_API_KEY:'', XIAOYU_LAN_CODE:'', XIAOYU_TRUST_LAN:'', PORT:'0', HOST:'127.0.0.1'} });
   server.stderr.on('data', d => console.error(String(d)));
   const [line] = await Promise.race([once(server.stdout,'data'),once(server,'exit').then(()=>{throw Error('测试服务启动失败，请先释放 5678。')})]);
   origin = String(line).trim().split(' ').at(-1).replace('localhost','127.0.0.1');
@@ -2006,6 +2006,56 @@ test('设置分类、实时样例和局域网开关在桌面与手机布局可�
   page.once('dialog',d=>d.accept());
   await toggle.click();
   await expect(toggle).toHaveAttribute('aria-checked','false');
+});
+
+test('可信局域网免密显示管理功能，设置由环境托管，API 示例遵守显式密钥',async({page,request},testInfo)=>{
+  const btn=name=>page.getByRole('button',{name,exact:true});
+  let keyed=false;
+  await page.route('**/api/access',route=>route.fulfill({json:{local:true,enabled:true,authenticated:true}}));
+  await page.route('**/api/access/settings',route=>route.fulfill({json:{
+    enabled:true,managed:true,trustLan:true,apiMode:keyed?'environment':'trusted',interfaces:[],port:5678
+  }}));
+  await page.route('**/openapi.json',async route=>{
+    const spec=await (await route.fetch()).json();
+    for(const methods of Object.values(spec.paths))for(const op of Object.values(methods)){
+      op.security=keyed?[{bearerApiKey:[]}]:[];
+    }
+    await route.fulfill({json:spec});
+  });
+  const doc=await (await request.post(origin+'/api/docs',{data:{title:'可信内网测试',text:'测试文档。'}})).json();
+  try{
+    await page.reload();
+    await expect(page.getByRole('main',{name:'局域网登录'})).toHaveCount(0);
+    await btn('渠道管理').click();
+    await expect(btn('新增渠道')).toBeVisible();
+    await btn('文档历史').click();
+    await page.getByLabel('搜索文档').fill('可信内网测试');
+    await expect(btn('重命名')).toBeEnabled();
+    await expect(btn('删除文档')).toBeEnabled();
+    for(const requireKey of [false,true]){
+      keyed=requireKey;
+      await btn('设置').click();
+      await btn('局域网访问').click();
+      await expect(page.getByRole('heading',{name:'可信局域网免密完全管理'})).toBeVisible();
+      const toggle=page.getByRole('switch',{name:'允许局域网访问'});
+      await expect(toggle).toBeDisabled();
+      await expect(toggle).toHaveAttribute('aria-checked','true');
+      await expect(page.getByText(/XIAOYU_TRUST_LAN/)).toBeVisible();
+      await expect(btn('重置访问码')).toHaveCount(0);
+      await expect(btn('生成 API Key')).toHaveCount(0);
+      await expect(page.getByText(keyed?/使用服务器配置的 XIAOYU_API_KEY/:/当前未设置 API Key/)).toBeVisible();
+      if(!keyed)await page.screenshot({path:testInfo.outputPath('trusted-lan.png')});
+      await btn('API 文档').click();
+      await expect(page.locator('.server-url')).toContainText(keyed?'调用需填写 API Key':'可信局域网免密调用');
+      await expect(page.getByLabel('API Key',{exact:true})).toHaveCount(keyed?1:0);
+      for(const language of ['Shell','Node.js','Python']){
+        await page.getByRole('tablist',{name:'代码语言'}).getByRole('button',{name:language,exact:true}).click();
+        const snippet=page.locator('.code-sample pre');
+        if(keyed)await expect(snippet).toContainText('Bearer');
+        else await expect(snippet).not.toContainText('Authorization');
+      }
+    }
+  }finally{await request.delete(origin+'/api/docs/'+doc.id);}
 });
 
 test('局域网登录后可用创作、校对，退出后重新显示访问码入口',async({page},testInfo)=>{

@@ -19,6 +19,8 @@ const operations=computed(()=>{
   return out;
 });
 const active=computed(()=>operations.value.find(x=>x.key===selected.value)||operations.value[0]);
+const trustedNoKey=computed(()=>active.value?.operation.security?.length===0);
+const keyRequired=computed(()=>active.value?.operation.security?.every(s=>s.bearerApiKey)&&!trustedNoKey.value);
 function resolveSchema(schema){
   if(!schema?.$ref)return schema||{};
   const path=schema.$ref.replace(/^#\//,'').split('/');
@@ -93,10 +95,11 @@ const snippets=computed(()=>{
   const item=active.value;if(!item)return {};
   const url=endpointBase.value,body=requestBody.value||'{}',token='YOUR_API_KEY';
   const pythonPayload=JSON.stringify(body);
+  const omitKey=trustedNoKey.value;
   return {
-    curl:`curl -X ${item.method} '${url}' \\\n  -H 'Authorization: Bearer ${token}' \\\n  -H 'Content-Type: application/json'${item.operation.requestBody?` \\\n  -d '${body.replaceAll("'","'\\''")}'`:''}`,
-    javascript:`const response = await fetch('${url}', {\n  method: '${item.method}',\n  headers: {\n    Authorization: 'Bearer ${token}',\n    'Content-Type': 'application/json'\n  }${item.operation.requestBody?`,\n  body: JSON.stringify(${body})`:''}\n});\nconst result = await response.json();`,
-    python:`import json\nimport requests\n\nresponse = requests.${item.method.toLowerCase()}(\n    '${url}',\n    headers={'Authorization': 'Bearer ${token}'}${item.operation.requestBody?`,\n    json=json.loads(${pythonPayload})`:''}\n)\nprint(response.json())`,
+    curl:`curl -X ${item.method} '${url}' \\\n  ${omitKey?'':`-H 'Authorization: Bearer ${token}' \\\n  `}-H 'Content-Type: application/json'${item.operation.requestBody?` \\\n  -d '${body.replaceAll("'","'\\''")}'`:''}`,
+    javascript:`const response = await fetch('${url}', {\n  method: '${item.method}',\n  headers: {\n    ${omitKey?'':`Authorization: 'Bearer ${token}',\n    `}'Content-Type': 'application/json'\n  }${item.operation.requestBody?`,\n  body: JSON.stringify(${body})`:''}\n});\nconst result = await response.json();`,
+    python:`import json\nimport requests\n\nresponse = requests.${item.method.toLowerCase()}(\n    '${url}'${omitKey?'':`,\n    headers={'Authorization': 'Bearer ${token}'}`}${item.operation.requestBody?`,\n    json=json.loads(${pythonPayload})`:''}\n)\nprint(response.json())`,
   };
 });
 const snippet=computed(()=>snippets.value[language.value]||'');
@@ -120,12 +123,13 @@ onMounted(loadSpec);
           <h2>小鱼写作台 API</h2>
           <p>把现有模型渠道接入应用、脚本和自动化流程。基础聊天接口兼容 OpenAI Chat Completions，文章改写接口额外提供体裁、格式和保护规则。</p>
         </div>
-        <div class="server-url"><small>当前服务</small><code>{{base}}</code><span><i/>{{w.remoteDesk?'局域网调用需填写 API Key':'本机接口已就绪'}}</span></div>
+        <div class="server-url"><small>当前服务</small><code>{{base}}</code><span><i/>{{trustedNoKey?'可信局域网免密调用':keyRequired?'调用需填写 API Key':'本机接口已就绪'}}</span></div>
       </section>
 
       <div class="api-grid">
         <aside class="api-menu" aria-label="API 端点">
-          <label class="api-key"><ShieldCheck/><span><b>访问凭证</b><small>局域网调用请填写工作台提供的 API Key，程序会自动加上 Bearer 前缀。</small><input v-model="apiKey" type="password" autocomplete="off" placeholder="本机默认可留空" aria-label="API Key"/></span></label>
+          <div v-if="trustedNoKey" class="api-key"><ShieldCheck/><span><b>免密调用</b><small>当前地址无需 API Key。仅限可信内网使用。</small></span></div>
+          <label v-else class="api-key"><ShieldCheck/><span><b>访问凭证</b><small>填写工作台提供的 API Key，程序会自动加上 Bearer 前缀。</small><input v-model="apiKey" type="password" autocomplete="off" :placeholder="keyRequired?'请输入 API Key':'本机默认可留空'" aria-label="API Key"/></span></label>
           <section v-for="[group,items] in groups" :key="group">
             <h3>{{group}}</h3>
             <button v-for="item in items" :key="item.key" class="endpoint-link" :class="{active:selected===item.key}"
@@ -133,7 +137,7 @@ onMounted(loadSpec);
           </section>
           <details class="remote-help">
             <summary><Wifi/>局域网调用 API</summary>
-            <p>在本机「设置 → 局域网访问」中开启共享，复制 Base URL 和独立的 API Key。网页访问码只用于登录。</p>
+            <p>在「设置 → 局域网访问」中查看 Base URL 和认证方式。网页访问码只用于登录。</p>
             <p>OpenAI 客户端的 Base URL 以 <code>/v1</code> 结尾。单篇和批量改写使用 <code>/api/v1/rewrite</code> 和 <code>/api/v1/rewrite/batch</code>。</p>
           </details>
         </aside>
@@ -173,7 +177,7 @@ onMounted(loadSpec);
           </div>
           <div class="doc-block security-note">
             <h3><ShieldCheck/>认证与部署</h3>
-            <p>本机默认免 Key。跨设备使用 <code>Authorization: Bearer &lt;API Key&gt;</code>。如果部署时配置了 <code>XIAOYU_API_KEY</code>，所有客户端都使用该密钥。通过 <code>XIAOYU_LAN_CODE</code> 启用网页且未指定密钥时，服务器会在 <code>data/lan-api.key</code> 中生成独立密钥。</p>
+            <p>本机默认免 Key。启用 <code>XIAOYU_TRUST_LAN</code> 后，私有 IPv4 设备也可免密调用。若显式配置 <code>XIAOYU_API_KEY</code>，所有客户端均需发送 <code>Authorization: Bearer &lt;API Key&gt;</code>。普通访问码模式下，请使用独立的局域网 API Key。</p>
           </div>
         </main>
       </div>

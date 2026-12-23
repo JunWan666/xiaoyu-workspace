@@ -1,10 +1,11 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
+import ipaddr from 'ipaddr.js';
 
 export const keyDigest=value=>createHash('sha256').update(value).digest();
 
 export function isLoopbackAddress(address='') {
-  const value=String(address).toLowerCase().replace(/^::ffff:/,'');
-  return value==='::1' || value==='localhost' || value==='127.0.0.1' || value.startsWith('127.');
+  if(String(address).toLowerCase()==='localhost')return true;
+  try{return ipaddr.process(address).range()==='loopback';}catch{return false;}
 }
 
 function equalSecret(expected,received) {
@@ -12,8 +13,10 @@ function equalSecret(expected,received) {
   return a.length===b.length && timingSafeEqual(a,b);
 }
 
-export function checkApiAccess({remote=false,secret='',lanKeyHash,authorization=''}) {
+export function checkApiAccess({remote=false,secret='',lanKeyHash,trustedLan=false,authorization=''}) {
   const key=String(secret||'').trim();
+  // trustedLan 已由服务端按连接地址判定，不能覆盖显式密钥。
+  if(!key&&trustedLan)return null;
   const token=String(authorization||'').match(/^Bearer\s+(.+)$/i)?.[1]?.trim()||'';
   if(remote&&!key&&lanKeyHash){
     return token&&timingSafeEqual(lanKeyHash,keyDigest(token))?null:
