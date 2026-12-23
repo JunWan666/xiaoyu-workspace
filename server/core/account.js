@@ -1,4 +1,4 @@
-import {randomBytes,scrypt,timingSafeEqual} from 'node:crypto';
+import {createCipheriv,createDecipheriv,randomBytes,scrypt,timingSafeEqual} from 'node:crypto';
 import {promisify} from 'node:util';
 import {checkApiAccess,keyDigest} from './api-access.js';
 
@@ -12,6 +12,31 @@ const lifetime=12*60*60;
 const sessionId=req=>req.headers.cookie?.match(/(?:^|;\s*)xy_admin=([\w-]{43})(?:;|$)/)?.[1];
 const fail=(reply,status,error)=>reply.code(status).send({error});
 const hashPattern=/^[a-f0-9]{64}$/;
+
+// 复制用的密文使用独立随机盐。校验 API 调用仍只需要 apiHash。
+async function sealKey(apiKey,password,hash){
+  const salt=randomBytes(16).toString('hex'),iv=randomBytes(12);
+  const key=await passwordHash(password,salt);
+  try{
+    const cipher=createCipheriv('aes-256-gcm',key,iv);
+    cipher.setAAD(Buffer.from(hash,'hex'));
+    const data=Buffer.concat([cipher.update(apiKey,'utf8'),cipher.final()]);
+    return {salt,iv:iv.toString('hex'),data:data.toString('base64url'),tag:cipher.getAuthTag().toString('hex')};
+  }finally{key.fill(0);}
+}
+
+async function readKey(account,password){
+  const {salt,iv,data,tag}=account.encryptedKey;
+  const key=await passwordHash(password,salt);
+  try{
+    const decipher=createDecipheriv('aes-256-gcm',key,Buffer.from(iv,'hex'),{authTagLength:16});
+    decipher.setAAD(Buffer.from(account.apiHash,'hex'));
+    decipher.setAuthTag(Buffer.from(tag,'hex'));
+    const plain=Buffer.concat([decipher.update(Buffer.from(data,'base64url')),decipher.final()]);
+    if(!timingSafeEqual(keyDigest(plain),Buffer.from(account.apiHash,'hex')))throw Error('API Key 校验失败');
+    return plain.toString('utf8');
+  }finally{key.fill(0);}
+}
 
 // 账号与局域网访问码使用独立的会话和 API 密钥。切换模式时旧凭证不能继承管理员权限。
 export function createAccount({loadConfig,saveConfig,envKey,setupCode='',publicUrl='',clearLanSessions}){
@@ -52,6 +77,7 @@ export function createAccount({loadConfig,saveConfig,envKey,setupCode='',publicU
   }
   function settings(){
     return {enabled:active(),initialized:!!account,username:account?.username||'',
+      apiKeyCopyable:!!(account?.enabled&&account.apiHash&&account.encryptedKey&&!envKey),
       apiMode:envKey?(Buffer.byteLength(envKey)>=32?'environment':'invalid'):account?.apiHash?'account':'missing'};
   }
   function apiAccess(req){
@@ -109,14 +135,34 @@ export function createAccount({loadConfig,saveConfig,envKey,setupCode='',publicU
         return fail(reply,401,'初始化码不正确。');
       attempts.delete(req.ip);
     }
-    const actions=account?.enabled?['disable','edit','rotate']:['enable'];
+    const actions=account?.enabled?['disable','edit','rotate','copy']:['enable'];
     if(!actions.includes(action))return fail(reply,409,'当前状态不支持此操作，请刷新后重试。');
     if(account?.enabled&&!authorized(req))return fail(reply,401,'请重新登录。');
     if(action==='rotate'&&envKey)return fail(reply,409,'请在部署环境中更换 API Key。');
+    if(action==='copy'&&(envKey||!account.apiHash))return fail(reply,409,'仅可复制登录模式下由工作台生成的 API Key。');
     changing=true;
     try{
       if(account&&!await verify(req,reply,body.currentPassword,account.username))return;
       const next={...account,enabled:action!=='disable'};
+      if(action==='copy'){
+        let apiKey;
+        if(account.encryptedKey){
+          try{apiKey=await readKey(account,body.currentPassword);}
+          catch{return fail(reply,409,'密钥副本校验失败，请检查配置备份或重新生成 API Key。');}
+        }else{
+          // 旧版只有校验值。仅在管理员主动提供同一把有效密钥时补存密文。
+          apiKey=typeof body.existingKey==='string'?body.existingKey.trim():'';
+          if(!apiKey)return fail(reply,409,'旧版仅保存了校验值，请提供原 API Key，或在登录与安全中重置。');
+          if(!timingSafeEqual(keyDigest(apiKey),Buffer.from(account.apiHash,'hex')))return fail(reply,400,'原 API Key 与当前密钥不匹配。');
+          next.encryptedKey=await sealKey(apiKey,body.currentPassword,account.apiHash);
+        }
+        if(!authorized(req))return fail(reply,401,'登录已失效，请重新登录。');
+        if(!account.encryptedKey){
+          saveConfig({...loadConfig(),auth:next});
+          account=next;
+        }
+        return {apiKey};
+      }
       if(!account||action==='edit'){
         const username=typeof body.username==='string'?body.username.trim():'';
         if(!username||username.length>48||/\s|[\x00-\x1f\x7f]/u.test(username))
@@ -126,13 +172,23 @@ export function createAccount({loadConfig,saveConfig,envKey,setupCode='',publicU
           if(!validPassword(body.password))return fail(reply,400,'密码需为 10 至 128 个字符，不能全是空白。');
           next.salt=randomBytes(16).toString('hex');
           next.passwordHash=(await passwordHash(body.password,next.salt)).toString('hex');
+          if(account?.encryptedKey){
+            let key;
+            try{key=await readKey(account,body.currentPassword);}
+            catch{return fail(reply,409,'密钥副本校验失败，密码未更改。请检查配置备份或重置 API Key。');}
+            next.encryptedKey=await sealKey(key,body.password,next.apiHash);
+          }
         }
       }
       let apiKey;
-      if(action==='disable')delete next.apiHash;
+      if(action==='disable'){
+        delete next.apiHash;
+        delete next.encryptedKey;
+      }
       if((action==='enable'||action==='rotate')&&!envKey){
         apiKey=randomKey();
         next.apiHash=keyDigest(apiKey).toString('hex');
+        next.encryptedKey=await sealKey(apiKey,account?body.currentPassword:body.password,next.apiHash);
       }
       if(account?.enabled&&!authorized(req))return fail(reply,401,'登录已失效，请重新登录。');
       saveConfig({...loadConfig(),auth:next});
@@ -142,7 +198,8 @@ export function createAccount({loadConfig,saveConfig,envKey,setupCode='',publicU
         clearLanSessions();
         session(req,reply,next.enabled);
       }
-      return {...settings(),apiKey};
+      // 兼容旧版初始化客户端。新版网页只在单独验证密码后请求复制。
+      return body.returnKey===false?settings():{...settings(),apiKey};
     }finally{changing=false;}
   }
   return {active,pending,authorized,login,logout,update,settings,apiAccess,publicUrl};

@@ -2682,7 +2682,7 @@ test('无桌面首次初始化需要服务器初始化码，输入一致的密�
   await page.route('**/api/access/setup',route=>{
     const body=route.request().postDataJSON();
     created=body.setupCode==='setup for tests only'&&body.username==='admin'&&body.password==='test-password';
-    return route.fulfill(created?{json:{apiKey:'temporary-key'}}:{status:401,json:{error:'初始化码不正确。'}});
+    return route.fulfill(created?{json:{apiMode:'account',apiKeyCopyable:true,enabled:true}}:{status:401,json:{error:'初始化码不正确。'}});
   });
   await page.setViewportSize({width:390,height:810});
   await page.reload();
@@ -2697,7 +2697,8 @@ test('无桌面首次初始化需要服务器初始化码，输入一致的密�
   await expect(page.getByRole('alert')).toContainText('密码不一致');
   await page.getByLabel('确认密码',{exact:true}).fill('test-password');
   await page.getByRole('button',{name:'创建管理员并登录'}).click();
-  await expect(page.getByLabel('新 API Key',{exact:true})).toHaveValue('temporary-key');
+  await expect(page.getByRole('button',{name:'复制 API Key',exact:true})).toBeVisible();
+  await expect(page.getByLabel('新 API Key',{exact:true})).toHaveCount(0);
   await page.getByRole('button',{name:'进入工作台'}).click();
   await expect(page.getByRole('button',{name:'渠道管理'})).toBeVisible();
 });
@@ -2709,6 +2710,26 @@ test('登录与安全能创建管理员、改名、改密、重置密钥、退�
   const toggle=page.getByRole('switch',{name:'登录鉴权'});
   const security=async()=>{await btn('设置').click();await btn('登录与安全').click();};
   const password='test-account-2026',nextPassword='another test password';
+  // 只使用隔离页面中的模拟剪贴板，避免改动用户系统剪贴板。
+  await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.testCopy=text;}}}));
+  const copy=async(pass,wrongFirst=false)=>{
+    await page.evaluate(()=>{window.testCopy='';});
+    await btn('复制 API Key').click();
+    const dialog=page.getByRole('dialog',{name:'复制 API Key'});
+    await expect(dialog).toBeVisible();
+    await expect(input('登录密码')).toHaveValue('');
+    if(wrongFirst){
+      await input('登录密码').fill('incorrect password');
+      await btn('验证并复制').click();
+      await expect(dialog.getByRole('alert')).toContainText('密码不正确');
+      expect(await page.evaluate(()=>window.testCopy)).toBe('');
+      await expect(input('登录密码')).toHaveValue('');
+    }
+    await input('登录密码').fill(pass);
+    await btn('验证并复制').click();
+    await expect(dialog).toHaveCount(0);
+    return page.evaluate(()=>window.testCopy);
+  };
   const login=async(p,user,pass)=>{
     await input('用户名',p).fill(user);
     await input('密码',p).fill(pass);
@@ -2725,7 +2746,8 @@ test('登录与安全能创建管理员、改名、改密、重置密钥、退�
   await checkSecretToggle(page,'确认密码');
   await btn('创建并开启登录').click();
   await expect(toggle).toHaveAttribute('aria-checked','true');
-  const key=await input('新 API Key').inputValue();
+  await expect(input('新 API Key')).toHaveCount(0);
+  const key=await copy(password,true);
   expect(key.length).toBeGreaterThanOrEqual(32);
   const models=k=>request.get(origin+'/v1/models',{headers:k?{authorization:'Bearer '+k}:{}});
   expect((await models()).status()).toBe(401);
@@ -2762,6 +2784,7 @@ test('登录与安全能创建管理员、改名、改密、重置密钥、退�
     for(const field of ['当前密码','新密码','确认新密码'])await checkSecretToggle(page,field);
     await btn('保存修改').click();
     await expect(btn('修改账号')).toBeVisible();
+    expect(await copy(nextPassword)).toBe(key);
     await other.reload();
     await login(other,'new-editor',password);
     await expect(other.getByRole('alert')).toContainText('用户名或密码不正确');
@@ -2769,8 +2792,9 @@ test('登录与安全能创建管理员、改名、改密、重置密钥、退�
   await btn('重置 API Key').click();
   await input('当前密码').fill(nextPassword);
   await btn('确认重置 API Key').click();
-  await expect(input('新 API Key')).not.toHaveValue(key);
-  const fresh=await input('新 API Key').inputValue();
+  const fresh=await copy(nextPassword);
+  expect(fresh).not.toBe(key);
+  expect(fresh.length).toBeGreaterThanOrEqual(32);
   expect((await models(key)).status()).toBe(401);
   expect((await models(fresh)).status()).toBe(200);
   await btn('局域网访问').click();

@@ -6,7 +6,7 @@ import KeyReceipt from '../KeyReceipt.vue';
 import SecretInput from '../SecretInput.vue';
 
 const state=ref(null),action=ref(''),pending=ref(false),error=ref(''),success=ref('');
-const username=ref(''),current=ref(''),password=ref(''),confirmation=ref(''),issued=ref('');
+const username=ref(''),current=ref(''),password=ref(''),confirmation=ref('');
 const enabled=computed(()=>!!state.value?.enabled);
 const first=computed(()=>!state.value?.initialized);
 const editing=computed(()=>action.value==='edit'||(action.value==='enable'&&first.value));
@@ -34,11 +34,10 @@ async function save(){
   pending.value=true;
   try{
     const change=action.value;
-    const {apiKey,...info}=await api.updateAuth({action:change,currentPassword:current.value,
+    const info=await api.updateAuth({action:change,currentPassword:current.value,
       ...(editing.value?{username:username.value,password:password.value}:{})});
     state.value=info;
     loginRequired.value=info.enabled;
-    if(change!=='edit')issued.value=apiKey||'';
     choose('');
     if(change==='disable'){location.reload();return;}
     success.value=change==='edit'?'账号已更新，其他设备需重新登录。':change==='rotate'?'旧密钥已失效，请更新调用程序。':'登录鉴权已开启，当前设备已登录。';
@@ -110,9 +109,12 @@ onMounted(load);
         <p v-if="state.apiMode==='environment'">使用服务器配置的 XIAOYU_API_KEY，请在部署环境中更换。</p>
         <p v-else-if="state.apiMode==='invalid'" class="warning">服务器密钥不足 32 字节，API 已停用。请更新 XIAOYU_API_KEY 后重启。</p>
         <template v-else>
-          <p>外部接口使用独立密钥，修改登录密码不会影响 API 调用。</p>
-          <KeyReceipt v-if="issued" :key="issued" :value="issued"/>
-          <button class="secondary reset" :disabled="pending" @click="choose('rotate')"><RefreshCw/>{{state.apiMode==='missing'?'生成 API Key':'重置 API Key'}}</button>
+          <p v-if="state.apiMode==='account'&&!state.apiKeyCopyable">旧版仅保存了校验值。复制时可补填原密钥并加密保存。若已丢失，需重置并更新调用程序。</p>
+          <p v-else>每次复制都需验证登录密码。修改密码不会更换 API Key。</p>
+          <div class="actions">
+            <KeyReceipt v-if="state.apiMode==='account'" :state="state" :disabled="pending" @migrated="state.apiKeyCopyable=true"/>
+            <button class="secondary" :disabled="pending" @click="choose('rotate')"><RefreshCw/>{{state.apiMode==='missing'?'生成 API Key':'重置 API Key'}}</button>
+          </div>
         </template>
       </div>
     </section>
@@ -140,7 +142,7 @@ b{display:block;color:#324852;font-weight:600;margin-bottom:2px}
 strong{overflow-wrap:anywhere;flex:1;min-width:80px}
 label{display:block;margin:14px 0 5px;font-weight:550}
 form :deep(input){border:1px solid #d5e0e3;padding:10px 12px;width:100%;border-radius:9px;outline-color:var(--accent)}
-.actions{margin-top:20px}.reset{margin-top:14px}.secondary{font-size:13px;color:#087464}
+.actions{margin-top:20px}.secondary{font-size:13px;color:#087464}
 .warning,.success{margin-top:12px;color:#a14627}.success{color:#057665;gap:6px}
 button.primary.danger{background:#ad4233}
 @container(max-width:440px){.icon-tile{display:none}.account strong{flex-basis:100%}form :deep(input){font-size:16px}}

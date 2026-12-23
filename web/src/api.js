@@ -54,9 +54,10 @@ async function readStream(res,onEvent) {
 export const api = {
   access:()=>request('/access'),
   login:credentials=>request('/access/login','POST',credentials),
-  setup:credentials=>request('/access/setup','POST',credentials),
+  setup:credentials=>request('/access/setup','POST',{...credentials,returnKey:false}),
   auth:()=>request('/access/auth'),
-  updateAuth:values=>request('/access/auth','PUT',values),
+  updateAuth:values=>request('/access/auth','PUT',{...values,returnKey:false}),
+  copyApiKey:(currentPassword,existingKey,signal)=>request('/access/auth','PUT',{action:'copy',currentPassword,existingKey},signal),
   logout:()=>request('/access/logout','POST',{}),
   network:()=>request('/access/settings'),
   updateNetwork:values=>request('/access/settings','PUT',values),

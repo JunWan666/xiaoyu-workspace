@@ -8,7 +8,7 @@ import SecretInput from './SecretInput.vue';
 import {ownerOnly,router} from './router.js';
 
 const ready=ref(false),enabled=ref(false),busy=ref(false),code=ref(''),error=ref('');
-const username=ref(''),password=ref(''),confirmation=ref(''),apiKey=ref('');
+const username=ref(''),password=ref(''),confirmation=ref(''),created=ref(null);
 async function connect(login=false){
   if(busy.value)return;
   busy.value=true;error.value='';
@@ -16,7 +16,7 @@ async function connect(login=false){
     if(login&&setupRequired.value){
       if(password.value!==confirmation.value)throw Error('两次输入的密码不一致。');
       const result=await api.setup({username:username.value,password:password.value,setupCode:code.value});
-      apiKey.value=result.apiKey||'';
+      if(result.apiMode==='account')created.value=result;
     }else if(login){
       await api.login(loginRequired.value?{username:username.value,password:password.value}:{code:code.value.trim()});
     }
@@ -35,14 +35,15 @@ async function connect(login=false){
 onMounted(()=>connect());
 </script>
 <template>
-  <div v-if="ready&&!locked&&!apiKey" class="app-shell"><App/></div>
-  <main v-else-if="locked||error||apiKey" class="gate" :aria-label="loginRequired?'工作台登录':'局域网登录'">
-    <form v-if="apiKey" @submit.prevent="apiKey=''">
+  <div v-if="ready&&!locked&&!created" class="app-shell"><App/></div>
+  <main v-else-if="locked||error||created" class="gate" :aria-label="loginRequired?'工作台登录':'局域网登录'">
+    <form v-if="created" @submit.prevent="created=null">
       <header>
         <img src="/mark.svg" width="42" height="42" alt="">
         <h1>管理员已创建</h1>
       </header>
-      <KeyReceipt :value="apiKey"/>
+      <p>工作台已生成独立密钥。现在可以验证密码复制，之后也能在「登录与安全」中复制。</p>
+      <div class="copy-action"><KeyReceipt :state="created"/></div>
       <button class="primary">进入工作台<ArrowRight/></button>
     </form>
     <form v-else :class="{setup:setupRequired}" @submit.prevent="connect(enabled||loginRequired)">
@@ -90,6 +91,7 @@ onMounted(()=>connect());
 </template>
 <style scoped>
 .app-shell:not([hidden]){display:contents}
+.copy-action{display:flex;align-items:center;gap:8px;margin-top:12px}
 .gate{display:flex;flex-direction:column;min-height:100vh;min-height:100dvh;padding:clamp(12px,3vw,20px);background:radial-gradient(circle at 50% 20%,#e3f6f0,transparent 55%),#f4f8f9}
 form{margin:auto;flex:none;width:min(100%,400px);padding:clamp(18px,5vw,32px);border:1px solid var(--line);border-radius:18px;background:white;box-shadow:0 14px 60px #1848430d}
 header{display:flex;align-items:center;gap:12px;margin-bottom:10px}
