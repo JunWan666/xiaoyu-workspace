@@ -40,7 +40,21 @@
 
 使用 Node.js 22.13 或更高版本，依次执行 `npm ci`、`npm run build` 和 `npm start`，访问 http://127.0.0.1:5678/ 。设置 `XIAOYU_HOME` 可更改配置和文档的存放目录。
 
-Docker 使用 `docker compose up -d --build`，本地构建镜像为 `xiaoyu-workspace:local`。模型部署在容器外，填写容器可访问的 API 地址。容器中的 127.0.0.1 指容器自身。外部调用的认证与监听配置见[接口说明](api.md)。
+### Docker Compose
+
+默认使用 GitHub Container Registry 中的 `ghcr.io/junwan666/xiaoyu-workspace:latest`。GitHub Actions 在两种架构上分别构建和启动容器，再发布一个同时包含 `linux/amd64` 和 `linux/arm64` 的镜像清单。运行 Compose 时只拉取镜像，无需本地构建。
+
+桥接网络下，从宿主机访问容器时，请求来源可能是网桥地址。首次部署建议先在 Linux 主机上按 [README](../README.md#docker) 的主机网络方式配置渠道，或将已有服务的配置和数据迁移到下方数据卷。打开网页需在 `.env` 中设置随机的 `XIAOYU_LAN_CODE`，即使宿主机只绑定回环地址。桥接网络下网页登录后可以使用已配置的渠道，管理操作仅允许服务本机回环访问。
+
+```sh
+# 首次使用时复制示例并编辑访问设置。已有 .env 时保留原文件。
+test -f .env || cp .env.example .env
+docker compose pull
+docker compose up -d
+docker compose ps
+```
+
+如果镜像包为私有，请先使用具有读取权限的 GitHub 账号登录 `ghcr.io`。若要固定版本，可在 `.env` 里把 `XIAOYU_IMAGE` 改为已发布的版本标签或镜像摘要。模型部署在容器外，填写容器可访问的 API 地址。桥接网络下容器中的 127.0.0.1 指容器自身。外部调用的认证与监听配置见[接口说明](api.md)。
 
 首次部署默认使用 `xiaoyu-workspace_workspace-state` 数据卷。升级旧部署时，先用 `docker volume ls` 核对原卷名，在 `.env` 中把 `XIAOYU_STATE_VOLUME` 设为该名称。停掉旧实例后再启动新版，保留原卷。若曾设置自定义数据目录、监听地址或访问凭证，请分别迁移到 `XIAOYU_HOME`（Node.js）、`XIAOYU_BIND_ADDRESS`（Compose）和 `XIAOYU_API_KEY`。
 

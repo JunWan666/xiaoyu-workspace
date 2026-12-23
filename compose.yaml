@@ -1,9 +1,7 @@
 name: xiaoyu-workspace
 services:
   workspace:
-    build:
-      context: .
-    image: xiaoyu-workspace:local
+    image: ${XIAOYU_IMAGE:-ghcr.io/junwan666/xiaoyu-workspace:latest}
     init: true
     restart: unless-stopped
     ports:

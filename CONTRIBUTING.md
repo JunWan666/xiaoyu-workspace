@@ -35,3 +35,9 @@ Windows 上浏览器测试默认使用 Edge。其他系统先用 `npx playwright
    仓库按目录和文件类型允许提交源码与文档。增加新文件类型时，先检查 `.gitignore` 和 `.dockerignore` 的包含规则。接口示例使用统一别名 `rewrite`。
 2. 检查 [第三方声明](docs/third-party.md)，保留上游原有的署名和许可证。部署行为变化时同步更新 README 或修改记录。
 3. 按[提交规则](GIT_COMMIT_RULES.md)组织改动。用 `git log --oneline -1` 查看上一个编号，空仓库从 `001` 开始。每次提交只包含一类改动。正式发布时再同步版本与镜像标签。
+
+## 容器构建与发布
+
+[GitHub Actions](.github/workflows/ci.yml) 在拉取请求中运行测试和两个架构的容器启动检查。合并到 `main` 后，工作流通过仓库自带的 `GITHUB_TOKEN` 将镜像发布到 GHCR，并检查远端清单包含 AMD64 和 ARM64。也可在 Actions 页选择 `main` 手动执行。
+
+日常推送只更新 `latest`。正式发版时，先同步 `package.json` 和锁文件中的版本号，再推送对应的 `vMAJOR.MINOR.PATCH` 标签。工作流校验标签与项目版本一致后，同时更新版本标签和 `latest`。

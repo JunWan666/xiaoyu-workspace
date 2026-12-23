@@ -16,6 +16,27 @@
 
 ## 快速开始
 
+### Docker
+
+GitHub Actions 在 Linux AMD64 和 ARM64 上分别构建并验证镜像。两种架构使用同一地址，Docker 会自动匹配当前平台。
+
+```sh
+docker pull ghcr.io/junwan666/xiaoyu-workspace:latest
+```
+
+使用 Linux 主机网络在本机运行，打开 [http://127.0.0.1:5678/](http://127.0.0.1:5678/) 配置渠道。
+
+```sh
+docker run -d --name xiaoyu-workspace --restart unless-stopped \
+  --network host -e HOST=127.0.0.1 \
+  -v xiaoyu-workspace_workspace-state:/workspace/state \
+  ghcr.io/junwan666/xiaoyu-workspace:latest
+```
+
+使用桥接网络或 Docker Desktop 时，请先阅读 [Compose 部署与访问设置](docs/deployment.md#docker-compose)。查看 [GitHub Actions 构建记录](https://github.com/JunWan666/xiaoyu-workspace/actions/workflows/ci.yml)。
+
+### Node.js
+
 使用 Node.js 22.13 或更高版本，在项目根目录运行以下命令。
 
 ```sh
