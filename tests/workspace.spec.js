@@ -2029,6 +2029,54 @@ test('批量运行时能离开页面，进度继续更新且可回到批量页�
   await expect.poll(async()=>(await request.delete(origin+'/api/docs/'+working.id)).status()).toBe(200);
 });
 
+test('历史多选仅处理当前搜索结果，打包最新版、取消和确认删除',async({page,request},info)=>{
+  const btn=name=>page.getByRole('button',{name,exact:true});
+  const docs=[];
+  for(const title of ['样本文档甲一','样本文档甲二','样本文档乙']){
+    const doc=await (await request.post(origin+'/api/docs',{data:{title,text:'原稿'+title}})).json();
+    docs.push(doc);
+  }
+  try{
+    await request.post(origin+'/api/docs/'+docs[0].id+'/versions',{data:{text:'确认仅导出最新版',parentId:docs[0].versions[0].id}});
+    await btn('文档历史').click();
+    const search=page.getByLabel('搜索文档');
+    await search.fill('样本文档');
+    const all=page.getByRole('checkbox',{name:'全选搜索结果'});
+    await page.getByRole('checkbox',{name:'选择文档 样本文档乙'}).check();
+    await expect(all).toHaveJSProperty('indeterminate',true);
+    await all.check();
+    await expect(page.getByText('已选 3 篇')).toBeVisible();
+    await search.fill('样本文档甲');
+    await expect(page.getByText('已选 2 篇')).toBeVisible();
+    await expect(page.locator('.doc-row.selected')).toHaveCount(2);
+    await page.screenshot({path:info.outputPath('docs-selected.png')});
+    await btn('取消选择').click();
+    await expect(btn('批量删除')).toBeDisabled();
+    await all.check();
+    await page.setViewportSize({width:360,height:760});
+    expect(await page.locator('.page-body').evaluate(el=>el.scrollWidth-el.clientWidth)).toBeLessThanOrEqual(1);
+    await page.screenshot({path:info.outputPath('docs-mobile.png')});
+    const downloading=page.waitForEvent('download');
+    await btn('下载最新版本').click();
+    const {unzipSync,strFromU8}=await import('fflate');
+    const files=unzipSync(readFileSync(await (await downloading).path()));
+    expect(Object.values(files).map(bytes=>strFromU8(bytes)).sort()).toEqual(['确认仅导出最新版','原稿样本文档甲二'].sort());
+    let message;
+    page.once('dialog',d=>{message=d.message();return d.dismiss();});
+    await btn('批量删除').click();
+    expect(message).toContain('共 2 篇文档');
+    expect(message).not.toContain('样本文档乙');
+    await expect(page.locator('.doc-row.selected')).toHaveCount(2);
+    page.once('dialog',d=>d.accept());
+    await btn('批量删除').click();
+    await expect(page.getByText('没有找到相关文档')).toBeVisible();
+    await search.fill('样本文档');
+    await expect(page.locator('.doc-row')).toHaveCount(1);
+    await expect(page.getByRole('checkbox',{name:'选择文档 样本文档乙'})).not.toBeChecked();
+    expect((await request.get(origin+'/api/docs/'+docs[2].id)).status()).toBe(200);
+  }finally{for(const d of docs)await request.delete(origin+'/api/docs/'+d.id);}
+});
+
 test('主导航直接切换页面，保留工作区和批量列表，不重复标题和编辑器操作',async({page})=>{
   const button=name=>page.getByRole('button',{name,exact:true});
   const left=page.getByRole('textbox',{name:'原文'});
@@ -2575,6 +2623,9 @@ test('局域网登录后可用创作、校对，退出后重新显示访问码�
   await page.goto(origin+'/settings/security');
   await expect(page).toHaveURL(origin+'/');
   await expect(page.getByRole('switch',{name:'登录鉴权'})).toHaveCount(0);
+  await btn('文档历史').click();
+  await expect(btn('批量删除')).toHaveCount(0);
+  await expect(btn('删除文档')).toHaveCount(0);
   await btn('文章校对').click();
   await expect(page.getByRole('textbox',{name:'待校对稿'})).toBeVisible();
   await btn('设置').click();
