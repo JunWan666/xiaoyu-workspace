@@ -573,6 +573,29 @@ test('允许概括引导和简化排版，仍拦截改写步数、颠倒端口�
 });
 
 import {prepareReview,decideParagraph} from '../server/core/paragraph-review.js';
+import {selectedUnits} from '../shared/paragraph-range.js';
+
+test('连续片段只写一次，保留空白、其他段落和待复核坐标，不能跨越保护区域',async()=>{
+  const text='第一句的文字需要进一步修改。第二句也要在原来的基础上调整。\r\n\r\n换行后依然是正文。\r\n\r\n## 受保护的标题\r\n\r\n最后一段保留原样。';
+  const original=await rewriteMarkdown(text,{format:'markdown',segmented:{strength:5},emit(){},progress(){},generate:async s=>s});
+  const units=original.unitRanges;
+  assert.equal(units.length,4);
+  const v={id:'v2',text,humanize:{...original,mode:'markdown',intensity:3,retained:[1,3,4],fallbackDetails:[{paragraph:3},{paragraph:4}]}};
+  assert.deepEqual(selectedUnits(units,text,0,units[0].output[1]),{first:1,last:1});
+  assert.deepEqual(selectedUnits(units,text,0,units[2].output[0]),{first:1,last:2});
+  assert.equal(selectedUnits(units,text,units[1].output[1],units[2].output[0]),null);
+  const edit={paragraph:1,lastParagraph:3,scope:'body',action:'edit',parts:['修改第一句。','这一句也改好了。','下一行仍然有正文。']};
+  const result=decideParagraph({text},v,edit);
+  assert.equal(result.text,edit.parts[0]+edit.parts[1]+'\r\n\r\n'+edit.parts[2]+text.slice(units[2].output[1]));
+  assert.deepEqual(result.humanize.retained,[4]);
+  assert.deepEqual(result.humanize.fallbackDetails,[{paragraph:4}]);
+  assert.equal(result.text.slice(...result.humanize.unitRanges[3].output),'最后一段保留原样。');
+  assert.equal(decideParagraph({text},{...result,id:'v3'},{...edit,action:'keep'}).text,text);
+  assert.throws(()=>decideParagraph({text},v,{...edit,lastParagraph:4,action:'keep'}),/原文位置/);
+  assert.throws(()=>decideParagraph({text},v,{...edit,parts:['只写一段']}),/数量/);
+  assert.throws(()=>decideParagraph({text},v,{...edit,parts:['第一句','', '下一行']}),/填写/);
+  assert.equal(v.text,text);
+});
 
 test('单段失败保留首轮和补改候选，模型不能借别段标记取出链接',async()=>{
   const source={id:'src',text:'# 部署\n![保密图片](private.png)\n打开设置，选择导出目录，点击保存，重启后再检查端口 5678 的状态。'};

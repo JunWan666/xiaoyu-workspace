@@ -13,6 +13,7 @@ const errors = [];
 const reportCalls = [];
 const segmentCalls = [];
 const segmentPayloads = [];
+const selectionCalls=[];
 const outlineCalls = [];
 const proofCalls=[];
 const creationRun={active:0,peak:0,order:[]};
@@ -95,6 +96,10 @@ test.beforeAll(async () => {
     const source=data.messages.at(-1)?.content||'';
     if (system.includes('原文中需要编辑的片段')) reportCalls.push(data.messages);
     let text = source.split('\n\n').map(line=>line.replace('原来的句子','修改后的句子')).join('\n\n');
+    if(source.startsWith('跨句演示')){
+      if(selectionCalls.includes(source))text=source.replace('原来的句子','换一种写法');
+      selectionCalls.push(source);
+    }
     // 公开示例同时用于逐段修订演示和五档原样回显测试。
     if(data.top_k!=null){
       text=text.replace('我一般先把大家提到的书名记下来','我习惯先把大家提到的书名列出来')
@@ -182,7 +187,7 @@ test.afterAll(async () => {
 });
 test.beforeEach(async ({page},info) => {
   // 保留通用五档模式原有回归场景，逐段改写和校对流程走真实默认设置。
-  if(!/逐段模式切换|示例教程|通用渠道校对|多机改写|全篇和本段流式|设置分类|文章创作默认顺序/.test(info.title))await page.addInitScript(()=>{
+  if(!/逐段模式切换|示例教程|通用渠道校对|多机改写|全篇和本段流式|设置分类|文章创作默认顺序|跨句选区/.test(info.title))await page.addInitScript(()=>{
     const key='xiaoyu:workspace:1';
     if(!localStorage.getItem(key))localStorage.setItem(key,JSON.stringify({segmentEnabled:false}));
   });
@@ -1786,6 +1791,60 @@ test('主导航直接切换页面，保留工作区和批量列表，不重复�
   await expect(button('文章创作')).toHaveAttribute('aria-current','page');
 });
 
+test('跨句选区在修订与净稿里都能整组重写与还原，保留其余段落和坐标',async({page,request},info)=>{
+  const btn=name=>page.getByRole('button',{name,exact:true});
+  const left=page.getByRole('textbox',{name:'原文',exact:true});
+  const source=['跨句演示第一句原来的句子需要调整。','跨句演示第二句原来的句子也要调整。'];
+  const extra='末尾原来的句子，请不要修改其他部分。';
+  const paragraph=source.join('');
+  const text='## 标题\n\n'+paragraph+'\n\n'+extra;
+  selectionCalls.length=0;
+  await btn('Markdown 教程').click();
+  await left.fill(text);
+  await left.press('Control+Enter');
+  await expect(page.getByText('V2',{exact:true})).toBeVisible();
+  const region=page.getByRole('region',{name:'修订内容'});
+  const after=text.replaceAll('原来的句子','修改后的句子');
+  const drag=()=>region.evaluate(el=>{
+    const nodes=[...el.querySelectorAll('ins')].slice(0,2);
+    const first=nodes[0].firstChild,last=nodes[1].firstChild;
+    el.focus();
+    getSelection().setBaseAndExtent(last,last.length,first,0);
+    el.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));
+  });
+  const rewrite=btn('重写 2 个片段');
+  await drag();
+  await expect(rewrite).toBeVisible();
+  await page.screenshot({path:info.outputPath('group-toolbar.png')});
+  await page.locator('.deletion-toggle').click();
+  await drag();
+  await rewrite.click();
+  await expect(page.getByText('V3',{exact:true})).toBeVisible();
+  expect(selectionCalls).toEqual([...source,...source]);
+  await btn('净稿').click();
+  const right=page.getByRole('textbox',{name:'改写结果',exact:true});
+  const revised=after.replace(paragraph.replaceAll('原来的句子','修改后的句子'),paragraph.replaceAll('原来的句子','换一种写法'));
+  await expect(right).toHaveValue(revised);
+  await right.evaluate(el=>{
+    el.focus();
+    el.setSelectionRange(el.value.indexOf('跨句演示')-1,el.value.indexOf('末尾'),'backward');
+    el.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));
+  });
+  await expect(rewrite).toBeVisible();
+  await btn('还原原文').click();
+  await expect(page.getByText('V4',{exact:true})).toBeVisible();
+  await expect(right).toHaveValue(text.replace(extra,extra.replace('原来的','修改后的')));
+  const id=await page.evaluate(()=>JSON.parse(localStorage.getItem('xiaoyu:workspace:1')).id);
+  const doc=await (await request.get(origin+'/api/docs/'+id)).json();
+  expect(doc.versions).toHaveLength(4);
+  expect(doc.versions[1].text).toBe(after);
+  expect(doc.versions[2].text).toBe(revised);
+  for(const v of doc.versions.slice(1)){
+    const span=v.humanize.unitRanges[2];
+    expect(v.text.slice(...span.output)).toBe(extra.replace('原来的','修改后的'));
+  }
+});
+
 test('修订区拖选原位流式重写，保留其余各段、原版本和删除显示偏好',async({page,request})=>{
   const button=name=>page.getByRole('button',{name,exact:true});
   const left=page.getByRole('textbox',{name:'原文'});
@@ -2598,6 +2657,7 @@ test('全篇和本段流式改写中自动跟随开关始终可见并可临时�
  await left.press('Control+Enter');
  const pause=page.getByRole('button',{name:'暂停跟随'});
  await expect(pause).toBeVisible();
+ await expect(page.locator('.target .pane-heading .output-speed')).toContainText(/约 [\d.]+ tok\/s/);
  await pause.click();
  await expect(page.getByRole('button',{name:'跟随改写'})).toHaveAttribute('aria-pressed','false');
  await page.getByRole('button',{name:'跟随改写'}).click();
@@ -2614,12 +2674,14 @@ test('全篇和本段流式改写中自动跟随开关始终可见并可临时�
  });
  await button('重写本段').click({timeout:3000});
  await expect(right).toHaveValue('第一段需\n\n第二段稍后会接着处理，最后还需要回到结尾位置。');
+ await expect(page.locator('.target .pane-heading .output-speed')).toContainText(/约 [\d.]+ tok\/s/);
  await pause.click({timeout:2000});
  await expect(button('跟随改写')).toHaveAttribute('aria-pressed','false');
  await button('跟随改写').click({timeout:2000});
  await expect(pause).toHaveAttribute('aria-pressed','true');
  await button('停止重写').click({timeout:2000});
  await expect(right).toHaveValue(before);
+ await expect(page.locator('.target .pane-heading .output-speed')).toHaveCount(0);
  await expect(control).toHaveAttribute('aria-pressed','true');
 });
 

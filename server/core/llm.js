@@ -1,4 +1,5 @@
 import {router} from './router.js';
+import {streamCounter} from './throughput.js';
 import { isDeepSeek } from '../../shared/rewrite.js';
 
 // llm.js — OpenAI 兼容客户端（fetch 流式 SSE + 渠道探活）
@@ -84,25 +85,26 @@ export async function readServerSlots(ch){
 /** 流式补全：SSE 解析，delta 回调，返回全文 */
 export async function chatStream(ch, messages, onDelta, signal, options = {}) {
   if(!ch.members)return streamNode(ch,messages,onDelta,signal,options);
-  return router.run(ch,signal,async(node,mark)=>{
+  return router.run(ch,signal,async(node,mark,output,hints)=>{
     const timeout=AbortSignal.timeout(300000);
     const active=signal?AbortSignal.any([signal,timeout]):timeout;
     const controller=new AbortController();
     try{
-      return await streamNode(node,messages,delta=>{mark();onDelta(delta);},AbortSignal.any([active,controller.signal]),options);
+      return await streamNode(node,messages,delta=>{mark();onDelta(delta);},AbortSignal.any([active,controller.signal]),options,output,hints);
     }catch(e){
       if(!signal?.aborted && (timeout.aborted || e.message==='fetch failed' || e.message==='terminated'))e.retryable=true;
       throw e;
     }finally{controller.abort();}
-  },options.metrics);
+  },options.metrics,options.meter);
 }
 
-async function streamNode(ch,messages,onDelta,signal,options){
+async function streamNode(ch,messages,onDelta,signal,options,output,hints={}){
   const {metrics,disableThinking,sampling,overrides={}} = options;
+  const record=(output||options.meter)?streamCounter(output,options.meter):null;
   const started = performance.now();
   const elapsed = () => Math.round(performance.now() - started);
   options.onStage?.('requesting');
-  const r = await fetch(`${base(ch)}/chat/completions`, {
+  const request=extra=>fetch(`${base(ch)}/chat/completions`, {
     method: 'POST',
     headers: { ...auth(ch), 'content-type': 'application/json' },
     body: JSON.stringify({
@@ -112,11 +114,24 @@ async function streamNode(ch,messages,onDelta,signal,options){
       ...(disableThinking && isDeepSeek(ch.model) ? {thinking:{type:'disabled'}} : {}),
       ...generationOptions(ch,sampling),
       ...overrides,
+      ...extra,
     }),
     signal,redirect:'error',
   });
+  // 改写渠道优先请求用量。只有已返回过 timings 的上游才启用逐 token 计数。
+  const measure=ch.purpose==='rewrite'&&record&&!hints.basic;
+  const extra=measure?{stream_options:{include_usage:true},...(hints.timings?{timings_per_token:true}:{})}:{};
+  let r=await request(extra);
+  if(measure&&(r.status===400||r.status===422)){
+    // 某些兼容服务不接受扩展字段。仅在收到参数拒绝且尚无输出时退回原请求。
+    const problem=await r.text();
+    if(/stream_options|include_usage|timings_per_token/i.test(problem)){
+      r=await request({});
+      if(r.ok)hints.basic=true;
+    }
+  }
   if(!r.ok){
-    await r.body?.cancel();
+    if(!r.bodyUsed)await r.body?.cancel();
     throw Object.assign(new Error('模型服务返回 HTTP '+r.status),{retryable:r.status===429||r.status>=500});
   }
   if (metrics) metrics.headersMs = elapsed();
@@ -143,13 +158,17 @@ async function streamNode(ch,messages,onDelta,signal,options){
       if (j.error) throw new Error('模型服务生成失败，请检查渠道配置或服务日志。');
       const choice = j.choices?.[0];
       const d = choice?.delta?.content;
+      const predicted=j.timings?.predicted_n;
+      if(Number.isSafeInteger(predicted)&&predicted>0)hints.timings=true;
+      const tokens=j.usage?.completion_tokens||predicted;
+      record?.(typeof d==='string'?d:'',tokens);
       if (metrics) {
         // 只记信号和供应商给出的计数，不保存思考内容，也不用字符数冒充 token。
         if (choice?.delta?.reasoning_content || choice?.delta?.reasoning) {
           metrics.reasoning=true;
           if(!full)options.onStage?.('thinking');
         }
-        if (Number.isFinite(j.usage?.completion_tokens)) metrics.outputTokens = j.usage.completion_tokens;
+        if(Number.isSafeInteger(tokens)&&tokens>0)metrics.outputTokens=tokens;
         if (Number.isFinite(j.usage?.completion_tokens_details?.reasoning_tokens)) {
           metrics.reasoningTokens = j.usage.completion_tokens_details.reasoning_tokens;
         }

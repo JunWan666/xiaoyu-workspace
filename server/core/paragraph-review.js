@@ -8,6 +8,7 @@ import { scan } from './scan.js';
 import { reviewVersion } from './review.js';
 import { buildMessages } from './humanize.js';
 import { chatStream } from './llm.js';
+import { paragraphRange } from '../../shared/paragraph-range.js';
 
 export function prepareReview(source, version) {
   const h = version.humanize;
@@ -36,17 +37,22 @@ export function pendingParagraph(source, version, paragraph) {
 }
 
 // 只有用户点击单段重写时才请求当前渠道。预览不写入文档，也不自动补改。
-function selectedParagraph(source,version,paragraph,scope) {
-  if(scope!=='body')return pendingParagraph(source,version,paragraph);
+function selectedParagraph(source,version,paragraph,scope,last=paragraph) {
+  if(scope!=='body'){
+    if(last!==paragraph)throw Error('待复核段落请单独处理。');
+    return pendingParagraph(source,version,paragraph);
+  }
   prepareReview(source,version);
-  const span=version.humanize?.unitRanges?.[paragraph-1];
+  const span=paragraphRange(version.humanize?.unitRanges||[],paragraph,last,source.text,version.text);
   if(!span || version.humanize.mdMode==='strip') throw Error('这一段缺少对应的原文位置。');
   return {span,original:source.text.slice(...span.source)};
 }
-export async function suggestParagraph(source, version, paragraph, channel, signal, enabled, strength, scope, onPreview, fixedPrompt, safeFallback) {
-  const {span} = selectedParagraph(source,version,paragraph,scope);
+export async function suggestParagraph(source,version,request,channel,signal,onPreview,meter) {
+  const {paragraph,lastParagraph=paragraph,scope,segmented:enabled,segmentStrength:strength,segmentFixedPrompt:fixedPrompt,segmentSafeFallback:safeFallback}=request;
+  const {span} = selectedParagraph(source,version,paragraph,scope,lastParagraph);
   const h = version.humanize;
   const selection = {start:span.source[0], end:span.source[1]};
+  const ranges=lastParagraph===paragraph?null:h.unitRanges.slice(paragraph-1,lastParagraph).map(({source:[start,end]})=>({start,end}));
   if (enabled && !isRewriteChannel(channel)) throw new Error('请选择改写渠道。');
   const extra=writingInstructions(h.genre,h.writing,h.extra);
   const segmented = isRewriteChannel(channel) && enabled!==false
@@ -57,7 +63,7 @@ export async function suggestParagraph(source, version, paragraph, channel, sign
     } : null;
   const [system] = segmented ? [] : buildMessages({ ...h, extra, text:'', selection });
   const result = await rewriteMarkdown(source.text, {
-    html:h.genre==='html',format:h.format,rules:h.rules, segmented, selection, signal, intensity:h.intensity, compact:h.compact, tutorial:h.template?.id === 'tutorial',
+    html:h.genre==='html',format:h.format,rules:h.rules, segmented, selection, reportRanges:ranges, signal, intensity:h.intensity, compact:h.compact, tutorial:h.template?.id === 'tutorial',
     emit(){}, progress(){}, previewFromStart:!!onPreview,
     // 复用全文的标记还原和流式校验，只把本段的增量预览送到编辑器。
     previewInterval:20,
@@ -69,7 +75,7 @@ export async function suggestParagraph(source, version, paragraph, channel, sign
       generate:(content,instruction,onDelta,stage,batch,partSignal) => chatStream(channel,segmented ? segmentMessages(content,instruction) : [
       {role:'system',content:system.content+'\n\n'+instruction},{role:'user',content},
     ],onDelta,partSignal ? AbortSignal.any([signal,partSignal]) : signal,{
-      sampling:segmented ? segmentLevels[segmented.strength-1] : null,
+      meter,sampling:segmented ? segmentLevels[segmented.strength-1] : null,
     }),
   });
   signal?.throwIfAborted();
@@ -84,46 +90,68 @@ export async function suggestParagraph(source, version, paragraph, channel, sign
     }
   }
   const text = fallback?.candidates[0]?.text ?? result.full.slice(selection.start, result.full.length - (source.text.length-selection.end));
-  return {text, reason:fallback?.reason || '', round:'重新生成', model:channel.routeName};
+  let parts;
+  if(ranges){
+    // 每个选中的旧片段可能再次分句，按原文坐标合回原边界，避免改变后续段号。
+    let i=0;
+    parts=ranges.map(({start,end})=>{
+      const first=result.unitRanges[i];
+      while(i<result.unitRanges.length&&result.unitRanges[i].source[1]<=end)i++;
+      const last=result.unitRanges[i-1];
+      if(first?.source[0]!==start||last?.source[1]!==end)throw Error('无法确认片段边界，请分别重写。');
+      return result.full.slice(first.output[0],last.output[1]);
+    });
+  }
+  return {text,parts,reason:fallback?.reason || '', round:'重新生成', model:channel.routeName};
 }
 
 // 提交时只读服务端保存的范围。前端不能传入全文或修改别的段落。
 export function decideParagraph(source, version, request) {
-  const {paragraph, action, index} = request;
-  const {detail,span,original} = selectedParagraph(source,version,paragraph,request.scope);
-  const current=version.text.slice(...span.output);
-  let replacement;
-  if (action === 'keep') replacement = original;
-  else if (detail && action === 'accept' && Number.isInteger(index)) replacement = detail.candidates?.[index]?.text;
-  else if (action === 'edit') replacement = request.text;
-  if (typeof replacement !== 'string' || !replacement.trim()) throw new Error('请填写要保存的段落。');
-  if (/\[\[MD_+\d+\]\]/.test(replacement)) throw new Error('请先手动修复未还原的 Markdown 标记。');
-  if(version.humanize.genre==='html' && replacement!==original && htmlIssue(original,replacement,span.htmlKind))throw Error('只可修改 HTML 正文，请保留原有实体。');
-  const [start,end] = span.output;
-  const newline = source.text.includes('\r\n') ? '\r\n' : '\n';
-  replacement = replacement.replace(/\r\n?|\n/g,newline);
-  const changed = replacement !== current;
-  const h = structuredClone(version.humanize);
-  h.retained = (h.retained||[]).filter(n => n !== paragraph);
-  h.fallbackDetails = (h.fallbackDetails||[]).filter(item => item.paragraph !== paragraph);
-  h.decisions ??= [];
-  h.decisions.push({paragraph, action:changed ? action : 'keep', versionId:version.id, at:new Date().toISOString()});
-  const text = version.text.slice(0,start) + replacement + version.text.slice(end);
-  const delta = replacement.length - current.length;
-  for (const [i,unit] of h.unitRanges.entries()) {
-    if (i+1 === paragraph) unit.output[1] += delta;
-    else if (i+1 > paragraph) unit.output = unit.output.map(n => n+delta);
+  const {paragraph,lastParagraph=paragraph,action,index} = request;
+  const {detail,span} = selectedParagraph(source,version,paragraph,request.scope,lastParagraph);
+  const multi=lastParagraph!==paragraph;
+  if(multi&&action!=='keep'&&(action!=='edit'||!Array.isArray(request.parts)||request.parts.length!==lastParagraph-paragraph+1)){
+    throw Error('所选片段数量不一致。');
   }
+  const newline = source.text.includes('\r\n') ? '\r\n' : '\n';
+  const h = structuredClone(version.humanize);
+  const outside=n=>n<paragraph||n>lastParagraph;
+  h.retained = (h.retained||[]).filter(outside);
+  h.fallbackDetails = (h.fallbackDetails||[]).filter(item => outside(item.paragraph));
+  h.decisions ??= [];
+  let text='',cursor=0;
+  for(let n=paragraph;n<=lastParagraph;n++){
+    const unit=h.unitRanges[n-1];
+    const original=source.text.slice(...unit.source);
+    const [start,end]=unit.output;
+    let replacement;
+    if(action==='keep')replacement=original;
+    else if(detail&&action==='accept'&&Number.isInteger(index))replacement=detail.candidates?.[index]?.text;
+    else if(action==='edit')replacement=multi?request.parts[n-paragraph]:request.text;
+    if(typeof replacement!=='string'||!replacement.trim())throw Error('请填写要保存的段落。');
+    if(/\[\[MD_+\d+\]\]/.test(replacement))throw Error('请先手动修复未还原的 Markdown 标记。');
+    if(h.genre==='html'&&replacement!==original&&htmlIssue(original,replacement,unit.htmlKind))throw Error('只可修改 HTML 正文，请保留原有实体。');
+    if(action!=='keep')replacement=replacement.replace(/\r\n?|\n/g,newline);
+    text+=version.text.slice(cursor,start);
+    unit.output=[text.length,text.length+replacement.length];
+    text+=replacement;
+    cursor=end;
+    h.decisions.push({paragraph:n,action:replacement===version.text.slice(start,end)?'keep':action,versionId:version.id,at:new Date().toISOString()});
+  }
+  const range=[span.output[0],text.length];
+  const delta=text.length-cursor;
+  text+=version.text.slice(cursor);
+  for(let i=lastParagraph;i<h.unitRanges.length;i++)h.unitRanges[i].output=h.unitRanges[i].output.map(n=>n+delta);
   if (h.focus) {
-    h.focus.minor = h.focus.minor.filter(m=>m.paragraph !== paragraph);
+    h.focus.minor = h.focus.minor.filter(m=>outside(m.paragraph));
     for (const m of h.focus.minor) m.range = [...h.unitRanges[m.paragraph-1].output];
   }
-  if (!changed) return {changed,humanize:h,range:span.output};
+  if (text===version.text) return {changed:false,humanize:h,range:span.output};
   const review = createEditReview(h.intensity,h.segmented?.strength);
   for (const unit of h.unitRanges) observeUnit(review,source.text.slice(...unit.source),text.slice(...unit.output));
   h.editReview = review.summarize();
   h.revisedFrom = version.id;
   const report = scan(text);
   h.checks = reviewVersion(source.text,text,report,h.template?.id,h.mode);
-  return {changed,humanize:h,text,scan:report,range:h.unitRanges[paragraph-1].output};
+  return {changed:true,humanize:h,text,scan:report,range};
 }

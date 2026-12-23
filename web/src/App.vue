@@ -1,5 +1,6 @@
 <script setup>
 import Sidebar from './Sidebar.vue';
+import OutputSpeed from './OutputSpeed.vue';
 import {useRouter} from 'vue-router';
 import RewriteSettings from './views/RewriteSettings.vue';
 import {formatModes} from '../../shared/format-options.js';
@@ -134,7 +135,7 @@ const editNotice = computed(() => {
   return '正文改动 ' + stats.ratio + '% · ' + detail;
 });
 const reviewing = ref(null);
-function startParagraph(id){
+function startParagraph(id,last=id){
   if(w.busy || w.dirty || !id)return;
   hideTools();
   w.modal='';
@@ -145,8 +146,8 @@ function startParagraph(id){
   }else if(revisions.value?.element?.contains(window.getSelection()?.anchorNode)){
     window.getSelection().removeAllRanges();
   }
-  const scope=fallbackDetails.value.some(item=>item.paragraph===id)?'pending':'body';
-  w.rewriteParagraph(id,scope);
+  const scope=id===last&&fallbackDetails.value.some(item=>item.paragraph===id)?'pending':'body';
+  w.rewriteParagraph(id,scope,last);
 }
 function editUnit(){
   if(!activeSpan.value)return;
@@ -158,11 +159,11 @@ function editUnit(){
 }
 async function restoreUnit(){
   if(!canRestore.value)return;
-  const id=activeParagraph.value;
+  const id=activeParagraph.value,last=lastParagraph.value;
   hideTools();
   try{
-    const data=await w.decideParagraph({paragraph:id,scope:'body',action:'keep'});
-    if(data)notify('已还原第 '+id+' 段，原版本已保留');
+    const data=await w.decideParagraph({paragraph:id,lastParagraph:last,scope:'body',action:'keep'});
+    if(data)notify('已还原'+(last===id?'第 '+id+' 段':(last-id+1)+' 个片段')+'，原版本已保留');
   }catch(e){notify(e.message,true);}
 }
 function clearResult(){w.clearOutput();clean.value=false;}
@@ -348,7 +349,7 @@ const scoped = computed(() => w.reportOnly && !!w.report);
 const noTargets = computed(() => scoped.value && !reportRanges(w.report.segments, selection.value).length);
 const overview=ref();
 const sourceMirror = ref(null), sourceMarker = ref(null), revisions = ref(null);
-const {tools,activeParagraph,placement,activeSpan,canRestore,canEdit,hideTools,pickParagraph,touchPick,positionTools} =
+const {tools,activeParagraph,lastParagraph,unitCount,placement,activeSpan,canRestore,canEdit,hideTools,pickParagraph,touchPick,positionTools} =
   useParagraphTools(w,{clean,revisions,resultArea,showDeletions,fontSize});
 function scrollResult(event){
   onScroll(event,1);
@@ -528,7 +529,8 @@ function choose(value) {
             {{ tracking ? (followOn?'暂停跟随':'跟随改写') : '自动跟随' }}
           </button>
           <span class="grow"></span>
-          <template v-if="!tracking">
+          <OutputSpeed v-if="tracking" :speed="w.speed"/>
+          <template v-else>
             <button v-if="w.result && !w.dirty" class="proof-shortcut" :disabled="w.busy" @click="openProof" title="对照原文校对改写稿"><FilePenLine/>校对</button>
             <button v-if="w.result && !w.dirty" :disabled="w.busy" title="对比原文和当前改写版本" @click="w.modal = 'compare'"><GitCompare />对比</button>
             <button class="copy-shortcut" :disabled="!w.result || w.busy" title="复制净稿" @click="copyText(w.output)"><Copy />复制</button>
@@ -550,8 +552,10 @@ function choose(value) {
             </button>
           </template>
           <span class="grow"></span>
+          <small class="queue-count" v-if="tracking&&w.speed?.waiting">排队 {{w.speed.waiting}}</small>
+          <OutputSpeed v-if="!tracking&&!w.dirty&&!w.result?.humanize?.revisedFrom&&w.result?.humanize?.timing?.speed" average :speed="w.result.humanize.timing.speed"/>
           <div v-if="w.paragraphRun" class="unit-progress inline">
-            <small class="processing" role="status"><LoaderCircle class="spinner"/>{{w.paragraphRun.saving?'保存中':'正在重写第 '+w.paragraphRun.paragraph+' 段'}}</small>
+            <small class="processing" role="status"><LoaderCircle class="spinner"/>{{w.paragraphRun.saving?'保存中':'正在重写'+w.paragraphRun.label}}</small>
             <button class="stop" :disabled="w.paragraphRun.saving" @click="w.stop"><Square/>停止重写</button>
           </div>
           <small v-else-if="w.running" class="processing"><LoaderCircle class="spinner" />{{ progressText }}</small>
@@ -595,10 +599,10 @@ function choose(value) {
           <LineNumbers v-if="lineNumbers && (!isEmpty||w.output)" :editor="clean?resultArea:revisions?.element"
             :content="clean?w.displayOutput:revisions?.state" :font-size="fontSize" :show-deletions="showDeletions" />
           <div v-if="canEdit && activeSpan" ref="tools" class="paragraph-tools inline" role="group"
-            :aria-label="'第 '+activeParagraph+' 段操作'" :style="placement" @mousedown.prevent>
-            <button class="rewrite-unit" :disabled="!w.channel" @click="startParagraph(activeParagraph)" title="根据本段原文重新改写，通过校验后自动另存版本"><Sparkles/>重写本段</button>
-            <button :disabled="!canRestore" @click="restoreUnit" title="只还原当前段落，保留旧版本"><ArrowLeftToLine/>还原原文</button>
-            <button class="edit-unit" @click="editUnit" aria-label="编辑本段" title="编辑本段"><FilePenLine/></button>
+            :aria-label="unitCount>1?'选中 '+unitCount+' 个片段':'第 '+activeParagraph+' 段操作'" :style="placement" @mousedown.prevent>
+            <button class="rewrite-unit" :disabled="!w.channel" @click="startParagraph(activeParagraph,lastParagraph)" title="按选区涉及的完整片段重写，通过校验后另存一个版本"><Sparkles/>{{unitCount>1?'重写 '+unitCount+' 个片段':'重写本段'}}</button>
+            <button :disabled="!canRestore" @click="restoreUnit" title="还原选中的完整片段，保留旧版本"><ArrowLeftToLine/>还原原文</button>
+            <button v-if="unitCount===1" class="edit-unit" @click="editUnit" aria-label="编辑本段" title="编辑本段"><FilePenLine/></button>
           </div>
         </div>
         <footer class="pane-foot result-foot">
@@ -616,8 +620,8 @@ function choose(value) {
       </section>
     </div>
     <div class="status-line" :inert="settingsOpen">
-      <span v-if="w.paragraphRun"><ScanLine/>正在重写第 {{ w.paragraphRun.paragraph }} 段 · 有改动时自动另存版本</span>
-      <span v-else-if="w.running"><ScanLine/>{{percent}}% · 已输出 {{count(w.output)}} 字 · {{elapsedSeconds ? Math.round(w.output.replace(/\s/g,'').length / elapsedSeconds)+' 字/秒' : '正在准备'}}{{following?'':' · 跟随已暂停'}}</span>
+      <span v-if="w.paragraphRun"><ScanLine/>正在重写{{ w.paragraphRun.label }} · 有改动时自动另存版本</span>
+      <span v-else-if="w.running"><ScanLine/>{{percent}}% · 已输出 {{count(w.output)}} 字{{elapsedSeconds ? ' · '+Math.round(w.output.replace(/\s/g,'').length / elapsedSeconds)+' 字/秒' : ''}}{{w.speed?' · 本篇执行 '+w.speed.active+' 路':''}}{{following?'':' · 跟随已暂停'}}</span>
       <span v-else-if="selection && !w.running"><ScanText />{{ scoped ? (noTargets ? '选区内没有黄红片段' : '只改选区内的黄红部分') : w.strip ? "请切换到保留原格式后再改选区" : "仅改选中的 " + (selection.end - selection.start) + " 个字符，选区外原样保留" }} <button class="clear-selection" @click="clearEditorSelection">取消选区</button></span>
       <span v-else-if="outlining && !noTargets"><ShieldCheck />先提炼事实再改写 · {{ scoped ? '仅改黄红片段 · ' : '' }}每批增加一次模型请求</span>
       <span v-else-if="scoped"><ShieldCheck />{{ noTargets ? '全篇为人工特征，无需改写。取消“仅改黄红”可按普通模式改写。' : '按原文 PDF 改写 · 保留绿色片段及原格式' }}</span>
@@ -667,6 +671,12 @@ function choose(value) {
 
 .panes .editor textarea,.panes .editor .report-layer{font-size:var(--editor-font)}
 .unit-progress{gap:7px;margin-left:auto}
+.queue-count{color:#98621b}
+.target .pane-heading .output-speed{padding:3px 8px;background:var(--faint);border-radius:7px}
+@container(max-width:400px){
+  .target .pane-heading .output-speed{font-size:12px;padding-inline:4px}
+  .target .pane-heading:has(.output-speed) .version{display:none}
+}
 .unit-progress .stop{font-size:12px;min-height:27px;padding:2px 7px;gap:4px;background:#fff4f1}
 .unit-progress .stop svg{width:12px;height:12px}
 .paragraph-tools{position:absolute;z-index:5;gap:2px;padding:4px;max-width:calc(100% - 10px);border:1px solid #cce4dd;background:white;border-radius:11px;box-shadow:0 4px 17px #102d3930;user-select:none}

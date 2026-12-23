@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue';
 import { RefreshCw } from 'lucide-vue-next';
 import Modal from '../Modal.vue';
+import OutputSpeed from '../OutputSpeed.vue';
 import { levels, estimateModes, greenShare, minorEditPercent } from '../../../shared/rewrite.js';
 import { api } from '../api.js';
 import { recordedTemplate, genreName } from '../ui.js';
@@ -109,7 +110,8 @@ async function rescan() {
               <span>{{ seconds(r.firstTextMs) }}</span><span>{{ seconds(r.elapsedMs) }}</span>
               <span>{{ r.failed ? '失败' : r.outputTokens != null ? r.outputTokens + ' token' : r.characters + ' 字符' }}</span>
             </div>
-            <small>输出 token 按渠道返回的用量显示，可能包含思考。渠道未返回用量时只统计正文字符。</small>
+            <OutputSpeed v-if="timing.speed" average :speed="timing.speed"/>
+            <small>输出 token 按渠道返回的用量显示，可能包含思考。缺少用量时按正文估算，速度会标注「约」。{{h.revisedFrom?'这里显示原改写任务的统计。':''}}</small>
           </details>
           <details v-if="h.outline" class="outline-log">
             <summary>提纲改写 {{ h.outline.planned }} 段 · 直接改写 {{ h.outline.direct }} 段</summary>

@@ -1,4 +1,5 @@
 import {normalizeChannel} from '../../shared/channels.js';
+import {OutputMeter} from './throughput.js';
 
 // 同一个服务进程内，所有入口共用渠道计数。容量只在模型请求期间占用。
 export class ChannelRouter {
@@ -11,19 +12,22 @@ export class ChannelRouter {
     this.queue=[];
   }
   state(id){
-    if(!this.states.has(id))this.states.set(id,{active:0,completed:0,failures:0,until:0});
+    if(!this.states.has(id))this.states.set(id,{active:0,completed:0,failures:0,until:0,output:new OutputMeter(0),hints:{}});
     return this.states.get(id);
   }
   status(channels){
+    const now=performance.now();
     const entries=channels.map(raw=>{
       const c=normalizeChannel(raw);
-      const {active,completed,failures,until}=this.state(c.id);
-      return {id:c.id,active,limit:c.maxConcurrency,completed,failures,
+      const {active,completed,failures,until,output}=this.state(c.id);
+      return {id:c.id,active,limit:c.maxConcurrency,completed,failures,speed:output.live(now),
         retryInMs:Math.max(0,until-Date.now()),waiting:this.queue.filter(j=>j.ids.has(c.id)).length};
     });
     const ids=new Set(channels.filter(c=>normalizeChannel(c).purpose==='rewrite').map(c=>c.id));
     const rewrites=entries.filter(c=>ids.has(c.id));
-    return {channels:entries,rewrite:{
+    const rewriteSpeed={tokensPerSecond:Math.round(rewrites.reduce((n,c)=>n+c.speed.tokensPerSecond,0)*10)/10,
+      estimated:rewrites.some(c=>c.speed.estimated)};
+    return {channels:entries,rewriteSpeed,rewrite:{
       active:rewrites.reduce((s,c)=>s+c.active,0),
       capacity:channels.map(normalizeChannel).filter(c=>c.purpose==='rewrite'&&c.enabled).reduce((s,c)=>s+c.maxConcurrency,0),
       waiting:this.queue.filter(j=>j.members[0]?.purpose==='rewrite').length
@@ -33,7 +37,12 @@ export class ChannelRouter {
     const next=new Map(channels.map(normalizeChannel).filter(c=>c.enabled).map(c=>[c.id,c]));
     for(const [id,c] of next){
       const old=this.live?.get(id);
-      if(!old||old.baseUrl!==c.baseUrl||old.model!==c.model)this.state(id).until=0;
+      if(!old||old.baseUrl!==c.baseUrl||old.model!==c.model){
+        const state=this.state(id);
+        state.until=0;
+        state.hints={};
+        state.output=new OutputMeter(0);
+      }
     }
     this.live=next;
     this.drain();
@@ -76,12 +85,16 @@ export class ChannelRouter {
       this.drain();
     });
   }
-  async run(group,signal,perform,metrics){
+  async run(group,signal,perform,metrics,meter){
     let remaining=group.members||[normalizeChannel(group)];
     while(remaining.length){
       const start=Date.now();
-      const c=await this.acquire(remaining,signal);
+      let c;
+      if(meter)meter.waiting++;
+      try{c=await this.acquire(remaining,signal);}
+      finally{if(meter)meter.waiting--;}
       const state=this.state(c.id);
+      if(meter)meter.active++;
       if(metrics){
         metrics.waitMs=(metrics.waitMs||0)+Date.now()-start;
         metrics.channelId=c.id;
@@ -90,7 +103,7 @@ export class ChannelRouter {
       let emitted=false;
       try{
         signal?.throwIfAborted();
-        const value=await perform(c,()=>{emitted=true;});
+        const value=await perform(c,()=>{emitted=true;},state.output,state.hints);
         state.completed++;
         return value;
       }catch(error){
@@ -103,6 +116,7 @@ export class ChannelRouter {
         remaining=remaining.filter(m=>m.id!==c.id && this.state(m.id).until<=Date.now());
         if(!remaining.length)throw error;
       }finally{
+        if(meter)meter.active--;
         state.active--;
         this.drain();
       }

@@ -9,6 +9,7 @@ import WorkspacePage from '../WorkspacePage.vue';
 import SwitchSetting from './SwitchSetting.vue';
 import ModelPicker from './ModelPicker.vue';
 import SecretInput from '../SecretInput.vue';
+import OutputSpeed from '../OutputSpeed.vue';
 
 const {workspace:w}=defineProps({workspace:Object});
 const route=useRoute(),router=useRouter();
@@ -22,7 +23,7 @@ function displayName(channel){
   const start=channel.name.toLowerCase().indexOf(channel.model.toLowerCase());
   return start<0?channel.name:channel.name.slice(0,start)+'改写服务'+channel.name.slice(start+channel.model.length);
 }
-const loadOf=c=>w.load?.channels.find(s=>s.id===c.id);
+const loadOf=c=>w.load?.channels?.find(s=>s.id===c.id);
 const enabledCount=computed(()=>rows.value.filter(c=>c.enabled).length);
 const capacity=computed(()=>rows.value.reduce((n,c)=>n+(c.enabled?c.maxConcurrency:0),0));
 const inUse=computed(()=>rows.value.reduce((n,c)=>n+(c.enabled?(loadOf(c)?.active??0):0),0));
@@ -293,8 +294,10 @@ async function test(id) {
           <p>{{rewrite?'优先使用首选服务器，满载后自动分配到其他服务器。全部繁忙时按顺序等待。':'供文章校对等业务单独选择。选择某个模型后，只向该渠道发送内容。'}}</p>
         </div>
         <div class="figures">
+          <OutputSpeed v-if="rewrite" :speed="w.load?.rewriteSpeed"/>
           <span v-if="rewrite">处理中 <strong>{{w.load?.articles?.total??'—'}}</strong> 篇</span>
           <span v-if="rewrite">其中 API <strong>{{w.load?.articles?.api??'—'}}</strong> 篇</span>
+          <span v-if="rewrite&&w.load?.batches?.active">API 批次 <strong>{{w.load.batches.active}}</strong> · 待开始 <strong>{{w.load.batches.pending}}</strong> 篇</span>
           <span>已启用 <strong>{{enabledCount}}</strong> / {{rows.length}}</span>
           <span>并发占用 <strong>{{w.load?inUse:'—'}} / {{capacity}}</strong></span>
           <span v-if="rewrite">排队片段 <strong>{{w.load?.rewrite?.waiting??'—'}}</strong></span>
@@ -322,6 +325,7 @@ async function test(id) {
           <div><p>{{rewrite?'对外别名 · rewrite':c.model}}</p><small>{{c.baseUrl}}</small></div>
           <div class="load-info">
             <small :class="{red:c.enabled&&loadOf(c)?.retryInMs}">{{activity(c)}}</small>
+            <OutputSpeed v-if="c.enabled||loadOf(c)?.active" :speed="loadOf(c)?.speed"/>
             <small>{{c.enabled?'并发 '+(loadOf(c)?.active??'—')+' / '+c.maxConcurrency:'并发上限 '+c.maxConcurrency+' 路'}}</small>
           </div>
           <div class="meter"><i :style="{width:Math.min(100,(loadOf(c)?.active||0)*100/c.maxConcurrency)+'%'}"/></div>
@@ -335,7 +339,7 @@ async function test(id) {
           <small v-if="tests[c.id]" :class="tests[c.id].ok?'green':'red'">{{tests[c.id].ok?'连接正常 · '+tests[c.id].latencyMs+' ms':tests[c.id].error || '连接失败 '+tests[c.id].status}}</small>
         </article>
       </div>
-      <p v-if="rows.length" class="caption">每 2 秒更新一次，仅统计经此写作台发出的模型请求。每个片段占用一路，不含连接测试。</p>
+      <p v-if="rows.length" class="caption">每 2 秒更新一次，仅统计经此写作台发出的模型请求。每个片段占用一路，不含连接测试。速度为并发输出合计，标注「约」表示含估算值。</p>
     </template>
   </WorkspacePage>
 </template>
@@ -350,7 +354,7 @@ async function test(id) {
 .group-info b{font-size:17px}
 .group-info p,.empty-list p,.caption{font-size:13px;color:#627582;margin:5px 0;overflow-wrap:anywhere}
 .figures{gap:18px;flex-wrap:wrap;font-size:13px;color:#61727c;font-variant-numeric:tabular-nums}.figures strong{color:var(--accent);font-size:17px;margin-left:4px}
-.load-info{justify-content:space-between;margin-top:8px}.item:not(.offline) .load-info small:first-child:not(.red){color:#007b68}
+.load-info{justify-content:space-between;flex-wrap:wrap;gap:5px;margin-top:8px}.item:not(.offline) .load-info small:first-child:not(.red){color:#007b68}
 .meter{border-radius:5px;height:5px;background:#edf1f2;overflow:hidden}.meter i{display:block;height:100%;background:#0a917d}
 .caption{margin-top:14px}.empty-list{padding:48px 18px;flex-direction:column;text-align:center;background:white;border:1px dashed #c9d9d9;border-radius:14px}
 .empty-list svg{color:var(--accent);width:28px;height:28px}

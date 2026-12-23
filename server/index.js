@@ -3,6 +3,7 @@ import { formatModes,formatRules } from '../shared/format-options.js';
 import {normalizeChannel,normalizeDefaults,groupChannels,selectGroup,creationConcurrency,rewriteAlias} from '../shared/channels.js';
 import {sharedChannels} from './core/rewrite-privacy.js';
 import {router} from './core/router.js';
+import {monitorOutput} from './core/throughput.js';
 import {proofread,rephraseIssue} from './core/proofread.js';
 // index.js — Fastify 服务端：API + SSE 改写流 + 静态 SPA（web/dist）
 import Fastify from 'fastify';
@@ -528,15 +529,16 @@ app.post('/api/docs/:id/versions/:vid/paragraph', async (req,reply) => {
     if (!channel) return unavailable(reply,body.channelId);
     const controller = new AbortController();
     reply.raw.once('close',()=>controller.abort());
-    const suggest=onPreview=>suggestParagraph(source,v,body.paragraph,channel,controller.signal,body.segmented,body.segmentStrength,body.scope,onPreview,body.segmentFixedPrompt,body.segmentSafeFallback);
+    const suggest=(onPreview,meter)=>suggestParagraph(source,v,body,channel,controller.signal,onPreview,meter);
     if(body.stream===true){
       const send=openEventStream(reply);
+      const monitor=monitorOutput(send,controller.signal);
       try {
-        const candidate=await suggest(partial=>send('preview',{partial}));
-        if(!controller.signal.aborted)send('done',candidate);
+        const candidate=await suggest(partial=>send('preview',{partial}),monitor.meter);
+        if(!controller.signal.aborted)send('done',{...candidate,speed:monitor.meter.summary()});
       }catch(e){
         if(!controller.signal.aborted)send('error',{message:e.message});
-      }finally{reply.raw.end();}
+      }finally{monitor.stop();reply.raw.end();}
       return;
     }
     try { return await suggest(); }
@@ -579,7 +581,7 @@ app.post('/api/docs/:id/humanize', async (req, reply) => {
     const latest=getDoc(doc.id);
     if(!latest||!getVersion(latest,src.id))throw Error('源文档或版本已删除');
     const v=result.save(latest,src.id);
-    send('done',{versionId:v.id,label:v.label,text:v.text,elapsedMs:result.elapsedMs,scan:v.scan});
+    send('done',{versionId:v.id,label:v.label,text:v.text,elapsedMs:result.elapsedMs,speed:result.speed,scan:v.scan});
   }catch(e){
     if(!send)return reply.code(e.statusCode||400).send({error:e.message});
     if(!controller.signal.aborted)send('error',{message:String(e.message||e)});
@@ -589,7 +591,7 @@ app.post('/api/docs/:id/humanize', async (req, reply) => {
   }
 });
 
-async function executeRewrite(doc,src,b,ch,clientSignal,open){
+async function executeRewrite(doc,src,b,ch,clientSignal,open,worker){
   const gdet = detectGenre(src.text);
   const requestedFormat=b.format??'auto';
   if(!formatModes.some(m=>m.id===requestedFormat))throw Object.assign(Error('改写模式无效'),{statusCode:400});
@@ -672,10 +674,15 @@ async function executeRewrite(doc,src,b,ch,clientSignal,open){
 
   clientSignal?.throwIfAborted();
   const send=open?.()||(()=>{});
-  const origin=open?'web':'api';
+  const origin=open||worker?.web?'web':'api';
   send('start', { genre, template, mode, intensity, compact, genreAuto: gdet.genre, genreReasons: gdet.reasons, channel:'改写渠道', model:rewriteAlias, presetId, concurrency });
   const t0 = Date.now();
   const controller = new AbortController();
+  const onUnits=worker?(processed,total)=>Object.assign(worker.progress,{
+    processed,total,percent:total?Math.min(99,Math.floor(processed*100/total)):0,
+  }):undefined;
+  if(!protect)onUnits?.(0,1);
+  const monitor=monitorOutput(open?send:worker?(_,speed)=>Object.assign(worker.progress,speed):null,clientSignal);
   articles[origin]++;
   try {
     const emit = (delta, sourceEnd, tail=false) => send('chunk', { delta, sourceEnd, tail });
@@ -687,7 +694,7 @@ async function executeRewrite(doc,src,b,ch,clientSignal,open){
       try {
         const activeSignal=partSignal ? AbortSignal.any([signal,partSignal]) : signal;
         const answer = await chatStream(ch,request,onDelta,activeSignal,{
-          metrics,disableThinking,
+          metrics,disableThinking,meter:monitor.meter,
           sampling:segmented ? segmentLevels[segmented.strength-1] : null,
         });
         metrics.characters = Array.from(answer).length;
@@ -703,7 +710,7 @@ async function executeRewrite(doc,src,b,ch,clientSignal,open){
     const { full: rawText, retained, fallbackDetails = [], focus, outline, localStats, unitRanges } = protect
       ? await rewriteMarkdown(text, {
           html, format, rules, segmented, tutorial: template.id === 'tutorial', retryLight: b.retryLight === true, outlineFirst, concurrency,
-          signal, emit, selection, reportRanges:ranges, compact, intensity, observe: review.observe, progress: data => send('progress', data),
+          signal, emit, selection, reportRanges:ranges, compact, intensity, observe: review.observe, progress: data => send('progress', data),onUnits,
           preview: open ? data => send('preview', data) : undefined,
           previewInterval:open&&segmented&&concurrency===1?32:65,
           generate: (content, instruction, onDelta, stage = 'retry', batch,partSignal) => {
@@ -718,7 +725,9 @@ async function executeRewrite(doc,src,b,ch,clientSignal,open){
           },
         })
       : { full: await timedChat(messages, emit, 'direct', 1), retained: [] };
-    timing.elapsedMs = Date.now() - t0;
+    if(!protect)onUnits?.(1,1);
+    timing.elapsedMs=Math.max(1,Math.round(performance.now()-monitor.meter.start));
+    timing.speed=monitor.meter.summary(timing.elapsedMs);
     signal.throwIfAborted();
     const full = !protect && compact ? compactProse(rawText) : rawText;
     if (!full.trim()) throw new Error('LLM 返回空文本');
@@ -750,8 +759,9 @@ async function executeRewrite(doc,src,b,ch,clientSignal,open){
         },
       });
     }
-    return {text:full,info:{genre:html?'html':genre,format},elapsedMs:Date.now()-t0,save};
+    return {text:full,info:{genre:html?'html':genre,format},elapsedMs:Date.now()-t0,speed:timing.speed,save};
   }finally{
+    monitor.stop();
     articles[origin]--;
     controller.abort();
   }

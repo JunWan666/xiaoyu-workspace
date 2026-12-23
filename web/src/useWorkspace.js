@@ -40,6 +40,9 @@ export function useWorkspace() {
   const page=computed(()=>route.name==='editor'?'':route.name);
   const load=ref(null), modal = ref(''), ready = ref(false), pending = ref(false), running = ref(false);
   const streamed = ref(''), error = ref(''), info = ref(null), elapsed = ref(0);
+  const speed=ref(null);
+  // 批量页面由 KeepAlive 保留。只共享导航和文档列表需要的状态，不占用创作页的运行锁。
+  const batch=ref({running:false,submitting:false,total:0,completed:0,failed:0,currentIds:[],revision:0});
   const preview = ref(''), progress = ref(null), sourceEnd = ref(null), previewEnd = ref(null);
   const cursor = computed(() => previewEnd.value ?? sourceEnd.value ?? (running.value ? progress.value?.firstOffset : null));
   const tailLength=ref(0),previewTail=ref(null);
@@ -118,6 +121,9 @@ export function useWorkspace() {
     catch{load.value=null;}
     finally{updating=false;}
   }
+  watch(()=>[page.value,running.value,!!paragraphRun.value],([pageName,writing,paragraph],[,wasWriting,wasParagraph])=>{
+    if(pageName==='channels'||pageName==='tasks'||wasWriting&&!writing||wasParagraph&&!paragraph)refreshLoad();
+  });
   async function checkModel(){
     await loadChannels();
     if(!channel.value)throw Error('没有已启用的改写渠道，请先在渠道管理中添加或启用。');
@@ -148,12 +154,13 @@ export function useWorkspace() {
   }
   const beforeUnload = e => {
     persist();
-    if (running.value || paragraphRun.value || (dirty.value && !cached.value)) { e.preventDefault(); e.returnValue = true; }
+    if (running.value || paragraphRun.value || batch.value.submitting || (dirty.value && !cached.value)) { e.preventDefault(); e.returnValue = true; }
   };
   onMounted(() => { init(); window.addEventListener('beforeunload', beforeUnload); });
   onUnmounted(() => { window.removeEventListener('beforeunload', beforeUnload); clearTimeout(timer); controller?.abort(); });
 
   function clearOutput() {
+    speed.value=null;
     tailLength.value=0;previewTail.value=null;
     preview.value = ''; progress.value = null; sourceEnd.value = previewEnd.value = null;
     streamed.value = ''; resultId.value = null; error.value = ''; info.value = null; elapsed.value = 0;
@@ -288,6 +295,7 @@ export function useWorkspace() {
         reportId: reportOnly.value ? report.value?.id : undefined,
       }, (ev, data) => {
         if (ev === 'start') info.value = data;
+        if (ev === 'speed') speed.value = data;
         if (ev === 'preview') {
           preview.value = data.partial;
           previewEnd.value = data.sourceEnd;
@@ -312,16 +320,19 @@ export function useWorkspace() {
       error.value = e.name === 'AbortError' ? '已停止，部分输出未保存' : e.message;
     } finally {
       preview.value = ''; previewEnd.value = previewTail.value = null;
+      speed.value=null;
       running.value = false; controller = null;
     }
   }
-  async function rewriteParagraph(paragraph,scope='body'){
-    const version=result.value,span=version?.humanize?.unitRanges?.[paragraph-1];
-    if(busy.value || dirty.value || !span || !channel.value)return;
+  async function rewriteParagraph(paragraph,scope='body',lastParagraph=paragraph){
+    const version=result.value,units=version?.humanize?.unitRanges;
+    if(busy.value || dirty.value || !units?.[paragraph-1] || !units[lastParagraph-1] || !channel.value)return;
     const docId=doc.value.id;
-    const request={paragraph,scope,channelId,segmented:segmented.value,segmentStrength:segmentStrength.value,segmentFixedPrompt:segmentFixedPrompt.value,segmentSafeFallback:segmentSafeFallback.value};
+    const range=[units[paragraph-1].output[0],units[lastParagraph-1].output[1]];
+    const label=lastParagraph===paragraph?'第 '+paragraph+' 段':(lastParagraph-paragraph+1)+' 个片段';
+    const request={paragraph,lastParagraph,scope,channelId,segmented:segmented.value,segmentStrength:segmentStrength.value,segmentFixedPrompt:segmentFixedPrompt.value,segmentSafeFallback:segmentSafeFallback.value};
     const task=paragraphRun.value={
-      paragraph,range:span.output,text:version.text,previous:version.text.slice(...span.output),partial:'',saving:false,
+      paragraph,label,range,text:version.text,previous:version.text.slice(...range),partial:'',saving:false,
     };
     pending.value=true;
     error.value='';
@@ -333,25 +344,28 @@ export function useWorkspace() {
       request.channelId=channelId;
       const candidate=await api.paragraphStream(docId,version.id,request,partial=>{
         if(!signal.aborted)paragraphRun.value.partial=partial;
-      },signal);
+      },signal,data=>{if(!signal.aborted)speed.value=data;});
       signal.throwIfAborted();
       if(candidate.reason || !candidate.text?.trim())throw Error(candidate.reason || '没有可用的改写内容');
       if(candidate.text===task.previous){
-        notify('第 '+paragraph+' 段内容相同，已保留当前版本');
+        notify(label+'内容相同，已保留当前版本');
         return;
       }
       // 只有收到完整且校验通过的候选才提交，取消和断流不会写入临时结果。
       paragraphRun.value.partial=candidate.text;
       paragraphRun.value.saving=true;
-      const data=await api.paragraph(docId,version.id,{paragraph,scope,action:'edit',text:candidate.text});
+      const data=await api.paragraph(docId,version.id,{paragraph,lastParagraph,scope,action:'edit',text:candidate.text,parts:candidate.parts});
       doc.value=data.doc;
       resultId.value=data.versionId;
       persist();
-      notify('第 '+paragraph+' 段已重写，另存为 '+number(result.value)+'，原版本已保留');
+      const rate=candidate.speed;
+      notify(label+'已重写，另存为 '+number(result.value)+'，原版本已保留'+
+        (rate?' · 平均 '+(rate.estimated?'约 ':'')+rate.tokensPerSecond.toFixed(1)+' tok/s':''));
     }catch(e){
       if(signal.aborted)notify('已停止重写，保留原来的结果');
-      else error.value='第 '+paragraph+' 段重写失败，已保留上次结果。'+e.message;
+      else error.value=label+'重写失败，已保留上次结果。'+e.message;
     }finally{
+      speed.value=null;
       paragraphRun.value=null;
       controller=null;
       pending.value=false;
@@ -371,5 +385,5 @@ export function useWorkspace() {
   function stop() { if(!paragraphRun.value?.saving)controller?.abort(); }
   return { remoteDesk,preferences,preferencesSaved,inactive,checkModel,load,ready,generalChannels,format,rules,writing,markChanges,displayOutput, clearOutput, rewriteSettings, segmented, segmentEnabled, segmentStrength, segmentFixedPrompt, segmentSafeFallback, doc, draft, title, source, result, versions, output, dirty, report, reportOnly, readingReport, importReport, removeReport, channelId, channels, channel,
     page, modal, genre, strip, extra, intensity, compact, retryLight, outlineFirst, concurrency, creationSlots, disableThinking, estimateMode, preset, presets, busy, pending, running, info, error, elapsed, cached, cursor, previewTail, progress,
-    number, loadChannels, reset, openDocument, useResult, ensureSource, save, run, stop, decideParagraph, rewriteParagraph, paragraphRun, paragraphPreview };
+    speed, batch, number, loadChannels, reset, openDocument, useResult, ensureSource, save, run, stop, decideParagraph, rewriteParagraph, paragraphRun, paragraphPreview };
 }

@@ -1,5 +1,7 @@
 import {computed,ref,nextTick,watch,onMounted,onUnmounted} from 'vue';
 import {textareaSelection} from './linkedScroll.js';
+import {notify} from './ui.js';
+import {paragraphRange,selectedUnits} from '../../shared/paragraph-range.js';
 
 // 修订视图包含删除线，段落偏移只按净稿文字计算。
 function revisionOffset(el,node,offset){
@@ -27,15 +29,17 @@ function readSelection(el,clean,output){
 }
 
 export function useParagraphTools(w,{clean,revisions,resultArea,showDeletions,fontSize}){
-  const tools=ref(null),activeParagraph=ref(0),placement=ref({visibility:'hidden'});
+  const tools=ref(null),activeParagraph=ref(0),lastParagraph=ref(0),placement=ref({visibility:'hidden'});
   const spans=computed(()=>w.result?.humanize?.mdMode==='strip'?[]:w.result?.humanize?.unitRanges||[]);
   const canEdit=computed(()=>!w.busy && !w.page && !w.modal && !w.dirty && !!spans.value.length);
-  const activeSpan=computed(()=>spans.value[activeParagraph.value-1]);
+  const activeSpan=computed(()=>paragraphRange(spans.value,activeParagraph.value,lastParagraph.value,w.source?.text,w.output));
+  const unitCount=computed(()=>lastParagraph.value-activeParagraph.value+1);
   const canRestore=computed(()=>activeSpan.value && w.source.text.slice(...activeSpan.value.source)!==w.result.text.slice(...activeSpan.value.output));
   const panel=()=>clean.value?resultArea.value:revisions.value?.element;
   let anchor,observer,frame=0;
   function hideTools(){
     activeParagraph.value=0;
+    lastParagraph.value=0;
     placement.value={visibility:'hidden'};
     observer?.disconnect();
     anchor=null;
@@ -52,16 +56,21 @@ export function useParagraphTools(w,{clean,revisions,resultArea,showDeletions,fo
   }
   async function pickParagraph(event){
     if(!canEdit.value || event?.key==='Escape'){hideTools();return;}
-    if(event?.type==='keyup' && !['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','Shift','Enter'].includes(event.key))return;
+    if(event?.type==='keyup' && !['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','Shift','Enter'].includes(event.key)&&!((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='a'))return;
     const el=panel();
     if(!el)return;
     const bounds=el.getBoundingClientRect();
-    if(event?.type==='mouseup' && event.detail && event.clientX>=bounds.left+el.clientWidth){hideTools();return;}
     const sel=readSelection(el,clean.value,w.output);
     if(!sel){hideTools();return;}
     const {start,end,backward}=sel;
-    const index=spans.value.findIndex(({output:[a,b]})=>a<=start && end<=b);
-    if(index<0 || (end>start && !w.output.slice(start,end).trim())){hideTools();return;}
+    const chosen=selectedUnits(spans.value,w.output,start,end);
+    if(!chosen||!paragraphRange(spans.value,chosen.first,chosen.last,w.source.text,w.output)){
+      hideTools();
+      if(event?.type==='mouseup'&&end>start&&w.output.slice(start,end).trim()){
+        notify('选区包含不可改写的内容，请只选连续正文，避开标题、图片和代码块。');
+      }
+      return;
+    }
     const rects=sel.rects.filter(r=>r.bottom>bounds.top && r.top<bounds.bottom && r.bottom>r.top);
     const rect=backward?rects[0]:rects.at(-1);
     if(!rect){hideTools();return;}
@@ -69,9 +78,11 @@ export function useParagraphTools(w,{clean,revisions,resultArea,showDeletions,fo
         (event.clientY<rect.top-9 || event.clientY>rect.bottom+9 || Math.abs(event.clientX-rect.left)>24)){
       hideTools();return;
     }
-    anchor={top:rect.top-bounds.top+el.scrollTop,bottom:rect.bottom-bounds.top+el.scrollTop,
+    // 多行选区优先把工具栏放在整块文字外，避免盖住选区的上一行。
+    anchor={top:rects[0].top-bounds.top+el.scrollTop,bottom:rects.at(-1).bottom-bounds.top+el.scrollTop,
       x:(rect.left+rect.right)/2-bounds.left};
-    activeParagraph.value=index+1;
+    activeParagraph.value=chosen.first;
+    lastParagraph.value=chosen.last;
     await nextTick();
     if(!anchor||!tools.value)return;
     positionTools();
@@ -81,8 +92,15 @@ export function useParagraphTools(w,{clean,revisions,resultArea,showDeletions,fo
     observer=new ResizeObserver(()=>{if(width!==el.clientWidth)hideTools();else positionTools();});
     observer.observe(el);
   }
+  let dragging=false;
   function dismiss(e){
+    dragging=!!panel()?.contains(e.target)&&e.button===0;
     if(!tools.value?.contains(e.target))hideTools();
+  }
+  function finishDrag(e){
+    // 松开鼠标的位置可能已经落到行号栏、空白边距或面板外。
+    if(dragging&&!panel()?.contains(e.target))pickParagraph(e);
+    dragging=false;
   }
   function escape(e){
     if(e.key==='Escape' && activeParagraph.value){
@@ -105,15 +123,17 @@ export function useParagraphTools(w,{clean,revisions,resultArea,showDeletions,fo
   watch([()=>w.result?.id,canEdit,clean,showDeletions,fontSize],hideTools);
   onMounted(()=>{
     document.addEventListener('pointerdown',dismiss,true);
+    document.addEventListener('mouseup',finishDrag,true);
     document.addEventListener('focusin',focusChanged);
     document.addEventListener('keydown',escape);
   });
   onUnmounted(()=>{
     document.removeEventListener('pointerdown',dismiss,true);
+    document.removeEventListener('mouseup',finishDrag,true);
     document.removeEventListener('focusin',focusChanged);
     document.removeEventListener('keydown',escape);
     cancelAnimationFrame(frame);
     observer?.disconnect();
   });
-  return {tools,activeParagraph,placement,activeSpan,canRestore,canEdit,hideTools,pickParagraph,touchPick,positionTools};
+  return {tools,activeParagraph,lastParagraph,unitCount,placement,activeSpan,canRestore,canEdit,hideTools,pickParagraph,touchPick,positionTools};
 }
