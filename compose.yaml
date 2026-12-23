@@ -1,0 +1,19 @@
+name: xiaoyu-workspace
+services:
+  workspace:
+    build:
+      context: .
+    image: xiaoyu-workspace:local
+    init: true
+    restart: unless-stopped
+    ports:
+      - "${XIAOYU_BIND_ADDRESS:-127.0.0.1}:5678:5678"
+    volumes:
+      - workspace-state:/workspace/state
+    environment:
+      HOST: 0.0.0.0
+      XIAOYU_LAN_CODE: ${XIAOYU_LAN_CODE:-}
+      XIAOYU_API_KEY: ${XIAOYU_API_KEY:-}
+volumes:
+  workspace-state:
+    name: ${XIAOYU_STATE_VOLUME:-xiaoyu-workspace_workspace-state}

@@ -1,0 +1,230 @@
+<script setup>
+import { computed, reactive, ref, onMounted, onUnmounted, nextTick, watch } from 'vue';
+import { X, RotateCcw, Check, SlidersHorizontal, ShieldCheck, BookOpen, FileText } from 'lucide-vue-next';
+import { formatRules, resetFormatRules } from '../../../shared/format-options.js';
+import { plainText } from '../../../shared/text.js';
+import { segmentLevels, levels, ratioGuide, tutorialRebuild, supportsOutline, batchLimit, isDeepSeek } from '../../../shared/rewrite.js';
+import RewriteRules from './RewriteRules.vue';
+import WritingOptions from './WritingOptions.vue';
+import SwitchSetting from './SwitchSetting.vue';
+import { writingTypes,writingOptions } from '../../../shared/writing-options.js';
+
+const props=defineProps({workspace:Object, articleGenre:String, draft:Object});
+const emit=defineEmits(['close']);
+const w=props.workspace;
+const dialog=ref(), active=ref('type');
+const profile=computed(()=>writingTypes[props.articleGenre]||writingTypes.article);
+const tabs=computed(()=>[
+  ['type',profile.value.tab,profile.value.format ? ShieldCheck : props.articleGenre==='novel'?BookOpen:FileText],
+  ['general','改写参数',SlidersHorizontal],
+]);
+// 两页共用一份草稿，只有保存时才更新工作台。
+const options=reactive({
+  segmentEnabled:w.segmentEnabled, preset:w.preset, strip:w.strip,
+  segmentFixedPrompt:w.segmentFixedPrompt,
+  segmentSafeFallback:w.segmentSafeFallback,
+  concurrency:w.concurrency, disableThinking:w.disableThinking, retryLight:w.retryLight,
+  outlineFirst:w.outlineFirst,
+  rules:formatRules(w.rules), writing:writingOptions(w.writing),
+});
+// 收起时只暂存有改动的项，避免覆盖切换模型等操作带来的新值。
+const original=JSON.parse(JSON.stringify(options));
+Object.assign(options,props.draft);
+if(w.format!=='auto' || props.articleGenre==='html' || w.report && w.reportOnly)options.strip=false;
+function pendingChanges(){
+  const entries=Object.entries(options).filter(([key,value])=>JSON.stringify(value)!==JSON.stringify(original[key]));
+  return entries.length ? Object.fromEntries(entries) : null;
+}
+defineExpose({pendingChanges});
+const genre=computed(()=>props.articleGenre);
+watch(()=>[w.genre,w.format,props.articleGenre],()=>{
+  if(w.format!=='auto' || genre.value==='html')options.strip=false;
+  active.value='type';
+  nextTick(()=>{if(dialog.value)dialog.value.querySelector('#type-panel').scrollTop=0;});
+});
+const level=computed(()=>levels[w.intensity-1]);
+const proofreading=computed(()=>w.intensity<=2);
+const localOptions=computed(()=>options.segmentEnabled);
+const eligible=computed(()=>supportsOutline(genre.value,w.intensity,'base',options.strip));
+function switchTab(key){
+  active.value=key;
+  nextTick(()=>dialog.value?.querySelector('[aria-selected="true"]')?.focus({preventScroll:true}));
+}
+function stepTab(event){
+  if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;
+  event.preventDefault();
+  if(event.key==='Home'||event.key==='End')switchTab(event.key==='Home'?'type':'general');
+  else {
+    const current=event.target?.id==='general-tab'?'general':'type';
+    switchTab(current==='general'?'type':'general');
+  }
+}
+function resetFormat(){
+  const key=genre.value;
+  if(profile.value.format){
+    resetFormatRules(options.rules,profile.value.format);
+    options.strip=false;
+  }else{
+    options.writing[key]=writingOptions()[key];
+    if(key==='novel')options.preset='base';
+  }
+  dialog.value.querySelector('#type-panel').scrollTop=0;
+}
+function save(){
+  Object.assign(w,options);
+  emit('close');
+}
+function onEscape(e){if(e.key==='Escape'){e.preventDefault();emit('close');}}
+onMounted(()=>{
+  window.addEventListener('keydown',onEscape);
+  dialog.value.querySelector('[aria-selected="true"]').focus({preventScroll:true});
+});
+onUnmounted(()=>window.removeEventListener('keydown',onEscape));
+</script>
+
+<template>
+  <dialog open ref="dialog" id="rewrite-settings" class="settings-drawer" aria-label="改写设置">
+    <header class="drawer-head">
+      <h2 id="settings-title">{{profile.name}}设置</h2>
+      <button class="icon" aria-label="关闭" @click="emit('close')" title="取消并关闭"><X/></button>
+    </header>
+    <div role="tablist" class="tabs" aria-label="设置分类" @keydown="stepTab">
+      <button v-for="[key,title,icon] of tabs" :key="key" :id="key+'-tab'" role="tab" :aria-selected="active===key"
+        :tabindex="active===key?0:-1" :aria-controls="key+'-panel'" @click="switchTab(key)">
+        <component :is="icon"/>{{title}}
+      </button>
+    </div>
+    <div v-show="active==='type'" class="drawer-body" id="type-panel" role="tabpanel" aria-labelledby="type-tab">
+      <RewriteRules v-if="profile.format" :options="options" :genre="genre" />
+      <div v-else class="fields">
+        <WritingOptions :options="options" :genre="genre"/>
+        <template v-if="genre==='novel'">
+          <label v-if="!localOptions">提示词模板
+            <select v-model="options.preset" :disabled="proofreading">
+              <option v-for="p in w.presets" :key="p.id" :value="p.id">{{ p.id === 'base' ? '自动匹配 · 仓库 01 · 小说' : p.name }}</option>
+            </select>
+          </label>
+          <small v-if="!localOptions && proofreading">轻度和适度使用独立校对规则，已选模板从标准档起生效。</small>
+          <small v-if="localOptions">逐段模式使用当前的叙事和对白偏好。关闭逐段改写后可选小说模板。</small>
+        </template>
+      </div>
+    </div>
+    <div v-show="active==='general'" class="drawer-body" id="general-panel" role="tabpanel" aria-labelledby="general-tab">
+      <div class="fields">
+        <div class="outline-option">
+          <SwitchSetting v-model="options.segmentEnabled" label="逐段模式"
+            description="开启后用十档强度逐段改写。关闭后沿用改写渠道，使用通用五档提示和分批规则。"/>
+        </div>
+        <section v-if="localOptions" class="explain">
+          <b>改写强度 {{ w.segmentStrength }} 档 · {{ segmentLevels[w.segmentStrength-1].label }}</b>
+          <p v-if="options.segmentSafeFallback">单段文字改动超过 {{ segmentLevels[w.segmentStrength-1].limit }}% 时，自动保留原文，段数可在扫描报告查看。比例按文字增删计算，忽略空白和标点。</p>
+          <p v-else>关闭幅度回退时，改写通过技术和格式检查后就会采用。开启后超过 {{ segmentLevels[w.segmentStrength-1].limit }}% 的改动会保留原文。</p>
+          <p v-if="w.segmentStrength>=7">较长的段落改动不足 {{ segmentLevels[w.segmentStrength-1].retryBelow }}% 或未通过校验时，再用原文生成一次，优先采用通过校验且改动较多的一版。</p>
+          <small>仅处理中文段落。1–6 档每段一次，7–10 档每段最多两次。强度越高越需要核对细节。</small>
+          <SwitchSetting v-model="options.segmentFixedPrompt" label="附加改写提示"
+            :description="options.segmentFixedPrompt ? '开启后每段额外发送一条通用改写说明。关闭后首轮只发送片段正文，重新生成时仍发送检查要求。' : '已关闭，首轮只发送片段正文。需要重新生成时仍会发送相应检查要求。'"/>
+          <SwitchSetting v-model="options.segmentSafeFallback" label="按幅度保留原文"
+            :description="options.segmentSafeFallback ? '开启后超过 '+segmentLevels[w.segmentStrength-1].limit+'% 的改写会保留原文。' : '关闭后不按改动比例退回原文，仍检查技术条件、格式和重复输出。'"/>
+        </section>
+        <section v-else class="explain">
+          <b>{{ level.label }} · {{ level.unit }}</b>
+          <p v-for="rule in level.rules" :key="rule">{{ rule }}</p>
+          <small v-if="level.maxRatio != null">正文改动比例{{ ratioGuide(level) }}，仅用于改后提醒。</small>
+          <small v-else-if="genre === 'tutorial' && !options.strip">重点处理含多项操作、条件或结果的段落，保留自然叙述和简短图注。</small>
+          <small v-else>按需要改动，通顺的段落可以原样保留。</small>
+          <details>
+            <summary>查看五档区别</summary>
+            <div class="ladder" v-for="entry in levels" :key="entry.label" :class="{chosen:level.label === entry.label}">
+              <b>{{ entry.label }}</b><span>{{ entry.instruction }}</span>
+            </div>
+          </details>
+        </section>
+        <label v-if="genre!=='html' && w.format==='auto'">格式处理
+          <select v-model="options.strip">
+            <option :value="false">保留原格式</option>
+            <option :value="true" :disabled="w.report && w.reportOnly">仅改写纯文本，移除图片和代码块</option>
+          </select>
+        </label>
+        <details v-if="options.strip && w.draft">
+          <summary>预览将发送的纯文本</summary>
+          <pre class="preview">{{ plainText(w.draft) || '没有正文' }}</pre>
+        </details>
+        <div class="outline-option" v-if="!localOptions && (genre === 'article' || genre === 'tutorial')">
+          <label class="inline"><input type="checkbox" v-model="options.outlineFirst" :disabled="!eligible">先提炼事实再改写</label>
+          <small v-if="!eligible">仅在深度或极致档且保留原格式时生效。</small>
+          <small v-else>每批先整理语气、事实和段落用途，再按提纲成文。增加一次模型请求，可能增加费用。提纲未通过校验的段落会直接改写。</small>
+          <small v-if="eligible && options.outlineFirst && genre === 'tutorial'">保留标题、图文和操作顺序。启用时暂停极致档自动补改。</small>
+        </div>
+        <div v-if="!localOptions && genre === 'tutorial' && !options.strip && !(eligible && options.outlineFirst)">
+          <label class="inline"><input type="checkbox" v-model="options.retryLight">极致档自动补改</label>
+          <small>重点段改动不足 {{ tutorialRebuild.change }}%，或原文至少 {{ tutorialRebuild.minHan }} 个汉字且按序保留了 {{ tutorialRebuild.retained }}% 以上时，把原文拆成分句交给模型重写。校验失败的重点段也会尝试修复。每批最多追加一次模型请求，可能增加费用。</small>
+        </div>
+        <div class="performance" v-if="!localOptions">
+          <label>批次并发数
+            <select v-model="options.concurrency" aria-label="批次并发数">
+              <option :value="0">自动 · 当前最多 {{ batchLimit(w.channel?.model) }} 批</option>
+              <option v-for="n in 4" :key="n" :value="n">{{ n === 1 ? '1 批 · 串行' : n + ' 批并行' }}</option>
+            </select>
+          </label>
+          <small>仅影响分批改写，结果仍按原文顺序显示。遇到限流或显存紧张时选 1 批。</small>
+          <template v-if="isDeepSeek(w.channel?.model)">
+            <label class="inline"><input type="checkbox" v-model="options.disableThinking">请求关闭 DeepSeek 思考模式</label>
+            <small>可缩短等待时间。兼容渠道可能忽略该参数或不支持它，默认沿用渠道设置。</small>
+          </template>
+        </div>
+      </div>
+    </div>
+
+    <footer>
+      <button v-if="active==='type'" class="reset" title="恢复本类型预设" @click="resetFormat"><RotateCcw/>恢复预设</button>
+      <span class="grow"></span>
+      <button class="secondary" @click="emit('close')">取消</button>
+      <button class="primary" @click="save"><Check/>保存设置</button>
+    </footer>
+  </dialog>
+</template>
+
+<style scoped>
+.settings-drawer{position:fixed;z-index:20;inset:var(--drawer-top,0px) 0 0 auto;margin:0;width:var(--settings-width);height:calc(100dvh - var(--drawer-top,0px));max-height:100dvh;max-width:100vw;border-radius:18px 0 0 18px;overflow:hidden;box-shadow:-12px 0 48px #182e3926}
+.settings-drawer[open]{display:flex;flex-direction:column}
+.drawer-head{display:flex;align-items:center;justify-content:space-between;padding:18px 20px 12px 24px}
+.drawer-head h2{font-size:19px;color:#20333c}
+.tabs{display:flex;gap:20px;padding:0 24px;border-bottom:1px solid var(--line)}
+.tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;gap:7px;min-height:42px;padding:0 4px 7px;color:#5d707c}
+.tabs button[aria-selected=true]{color:#007864;border-color:var(--accent);font-weight:650}
+.tabs button:hover{background:none;color:var(--accent)}
+.drawer-body{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:20px 24px 25px;scrollbar-width:thin}
+.drawer-body .fields{padding:0;gap:16px}
+.fields small{font-size:12px;line-height:1.65;color:#627682}
+.fields label.inline{cursor:pointer;gap:8px}
+.fields input[type=checkbox]{width:16px;height:16px;margin:0}
+.outline-option:has(.switch-setting){padding:8px 12px}
+.fields label:has(input:disabled){cursor:default;color:var(--muted)}
+.explain { padding:12px 14px; background:var(--bg); border-radius:9px; }
+.performance { display:grid; gap:7px; }
+.performance .inline { margin-top:3px; }
+.outline-option { padding:10px 12px; border:1px solid var(--line); border-radius:9px; }
+.outline-option:has(.switch-setting button[aria-checked=true]) { border-color:#9dd6c9; background:#f3fbf9; }
+.outline-option small { display:block; margin-top:4px; }
+.explain > b,.chosen b { color:#057564; }
+.explain small { display:block; margin:6px 0; }
+.ladder { display:grid; grid-template-columns:38px 1fr; gap:6px; margin-top:7px; font-size:13px; }
+.ladder b { font-size:13px; }
+.preview { font-family:inherit; white-space:pre-wrap; max-height:20vh; overflow:auto; }
+.settings-drawer footer{flex:none;border-top:1px solid var(--line);gap:8px;padding:15px 22px}
+.settings-drawer footer button{min-height:40px}
+.reset{font-size:13px;padding-inline:0}
+@media(max-width:440px){
+  .settings-drawer{border-radius:0}
+  .drawer-head{padding:13px 12px 6px 16px}
+  .tabs{padding-inline:14px;gap:12px}
+  .drawer-body{padding:16px}
+  .settings-drawer footer{padding:12px}
+  .settings-drawer footer button{padding:7px 10px;font-size:13px}
+  .settings-drawer .reset{padding-inline:0}
+}
+@media(prefers-reduced-motion:no-preference){
+  .settings-drawer[open]{animation:slide-in .16s ease-out}
+  @keyframes slide-in{from{transform:translateX(40px);opacity:.45}}
+}
+</style>
