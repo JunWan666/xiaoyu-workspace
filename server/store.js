@@ -34,7 +34,7 @@ export function loadConfig() {
 }
 function writeJson(file, value) {
   const temp = file + '.tmp';
-  fs.writeFileSync(temp, JSON.stringify(value, null, 2));
+  fs.writeFileSync(temp, JSON.stringify(value, null, 2), file===CONFIG_PATH?{mode:0o600}:undefined);
   fs.renameSync(temp, file);
 }
 export function saveConfig(cfg) {

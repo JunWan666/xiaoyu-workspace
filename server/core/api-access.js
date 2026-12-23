@@ -13,19 +13,20 @@ function equalSecret(expected,received) {
   return a.length===b.length && timingSafeEqual(a,b);
 }
 
-export function checkApiAccess({remote=false,secret='',lanKeyHash,trustedLan=false,authorization=''}) {
+export function checkApiAccess({remote=false,secret='',lanKeyHash,trustedLan=false,requireKey=false,authorization=''}) {
   const key=String(secret||'').trim();
   // trustedLan 已由服务端按连接地址判定，不能覆盖显式密钥。
-  if(!key&&trustedLan)return null;
+  if(!key&&trustedLan&&!requireKey)return null;
   const token=String(authorization||'').match(/^Bearer\s+(.+)$/i)?.[1]?.trim()||'';
-  if(remote&&!key&&lanKeyHash){
+  if((remote||requireKey)&&!key&&lanKeyHash){
     return token&&timingSafeEqual(lanKeyHash,keyDigest(token))?null:
-      {status:401,message:'Missing or invalid LAN API key. Use Authorization: Bearer <key>.'};
+      {status:401,message:'Missing or invalid API key. Use Authorization: Bearer <key>.'};
   }
+  if(requireKey&&!key)return {status:503,message:'Generate an API key in the login and security settings.'};
   if(!key)return remote
     ? {status:503,message:'Remote API is disabled. Set XIAOYU_API_KEY before exposing the network listener.'}
     : null;
-  if(remote&&Buffer.byteLength(key)<32)return {status:503,message:'XIAOYU_API_KEY must contain at least 32 UTF-8 bytes for remote access.'};
+  if((remote||requireKey)&&Buffer.byteLength(key)<32)return {status:503,message:'XIAOYU_API_KEY must contain at least 32 UTF-8 bytes for remote access.'};
   if(!token||!equalSecret(key,token))return {status:401,message:'Missing or invalid API key. Use Authorization: Bearer <key>.'};
   return null;
 }

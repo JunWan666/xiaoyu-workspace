@@ -35,7 +35,7 @@ export const openApiDocument={
     },
   },
   components:{
-    securitySchemes:{bearerApiKey:{type:'http',scheme:'bearer',bearerFormat:'API Key',description:'本机默认免密钥。可信局域网模式允许私有 IPv4 免密调用。显式配置 XIAOYU_API_KEY 后所有调用均需使用该密钥。'}},
+    securitySchemes:{bearerApiKey:{type:'http',scheme:'bearer',bearerFormat:'API Key',description:'开启登录鉴权后，所有设备都需独立 API Key。显式配置 XIAOYU_API_KEY 时使用该密钥。未启用登录时，本机默认免密，可信局域网模式允许私有 IPv4 免密调用。'}},
     schemas:{
       Model:{type:'object',required:['id','object','owned_by'],properties:{id:{type:'string'},object:{const:'model'},created:{type:'integer'},owned_by:{type:'string'}}},
       ModelList:{type:'object',required:['object','data'],properties:{object:{const:'list'},data:{type:'array',items:{$ref:'#/components/schemas/Model'}}}},

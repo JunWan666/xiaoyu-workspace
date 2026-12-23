@@ -45,11 +45,28 @@ curl "$BASE/api/v1/rewrite/batch" -H 'Content-Type: application/json' \
 
 聊天接口接受文本 `messages`、`model`、`stream`、`temperature`、`top_p`、`max_tokens`、`presence_penalty`、`frequency_penalty`、`stop` 和 `seed`。它支持一次补全和 SSE 流式输出，不实现函数调用、图像输入、多选项 `n` 或 token 用量估算。若要选择文章体裁、Markdown 保护或批量改写，请使用 `/api/v1/rewrite` 接口。
 
+## 登录模式下调用 API
+
+启用[登录鉴权](deployment.md#登录与内网穿透)后，所有设备调用 `/v1/*` 和 `/api/v1/*` 都必须携带 Bearer 密钥。本机和可信局域网设备也一样。登录密码和网页 Cookie 不能代替 API Key，API Key 也不能用于管理渠道、账号或文档。
+
+「设置 → 局域网访问」单独控制工作台和 API 是否接受私网连接。关闭后，局域网请求会被拒绝，或无法连接已关闭的网卡。重新打开后原密钥继续有效。通过回环连接的本机程序仍需 API Key。
+
+- 首次开启时请保存自动生成的 API Key。工作台只保存校验值。丢失时在「设置 → 登录与安全」输入当前密码重置，旧密钥立即失效。
+- 如果部署环境配置了 `XIAOYU_API_KEY`，则仅使用这把密钥。登录模式下密钥不足 32 个 UTF-8 字节会停用程序接口。移除环境密钥后如未生成过账号密钥，请在设置中生成。
+- `/openapi.json` 可通过已登录的浏览器或 Bearer 密钥获取。登录模式下文档中的服务地址使用站点相对路径，客户端请使用实际 HTTPS 入口。
+
+```sh
+BASE=https://desk.example.com
+curl "$BASE/v1/models" -H "Authorization: Bearer $API_KEY"
+curl "$BASE/api/v1/rewrite" -H "Authorization: Bearer $API_KEY" \
+  -H 'Content-Type: application/json' -d '{"text":"这是要改写的文章。"}'
+```
+
 ## 允许局域网调用 API
 
 ### 可信局域网的接口认证
 
-在无桌面 Ubuntu 或 Linux Docker 主机网络下，可用 `HOST=0.0.0.0` 和 `XIAOYU_TRUST_LAN=true` 启用[免密完全管理](deployment.md#可信局域网免密完全管理)。只有 `true` 和 `1` 有效，忽略首尾空白及大小写。默认关闭。
+以下规则仅适用于未开启登录鉴权的服务。在无桌面 Ubuntu 或 Linux Docker 主机网络下，可用 `HOST=0.0.0.0` 和 `XIAOYU_TRUST_LAN=true` 启用[免密完全管理](deployment.md#可信局域网免密完全管理)。只有 `true` 和 `1` 有效，忽略首尾空白及大小写。默认关闭。
 
 | 配置 | 网页管理 | 回环及私有 IPv4 的程序接口 |
 | --- | --- | --- |

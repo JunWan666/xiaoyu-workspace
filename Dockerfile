@@ -18,5 +18,5 @@ ENV HOST=0.0.0.0 PORT=5678 XIAOYU_HOME=/workspace/state
 RUN mkdir -p /workspace/state && chown node:node /workspace/state
 USER node
 EXPOSE 5678
-HEALTHCHECK --interval=30s --timeout=5s CMD ["node","-e","fetch('http://127.0.0.1:5678/api/genres').then(r=>process.exit(r.ok?0:1))"]
+HEALTHCHECK --interval=30s --timeout=5s CMD ["node","-e","fetch('http://127.0.0.1:5678/api/access').then(r=>process.exit(r.ok?0:1))"]
 CMD ["node","server/index.js"]

@@ -2,6 +2,8 @@ import {ref} from 'vue';
 
 export const remoteDesk=ref(false);
 export const locked=ref(false);
+export const loginRequired=ref(false);
+export const setupRequired=ref(false);
 
 async function request(url, method = 'GET', body, signal) {
   const response = await fetch('/api' + url, {
@@ -14,7 +16,11 @@ async function request(url, method = 'GET', body, signal) {
     throw new Error('工作台没有找到本地渠道接口，请刷新页面并确认 5678 上的服务已更新');
   }
   const data = await response.json().catch(() => { throw new Error('服务响应异常，请确认后端已启动'); });
-  if(data?.code==='DESK_LOCKED')locked.value=true;
+  if(data?.code==='DESK_LOCKED'){
+    loginRequired.value=!!data.loginRequired;
+    setupRequired.value=!!data.setupRequired;
+    locked.value=true;
+  }
   if (!response.ok || (data?.error && data.ok === undefined)) throw new Error(data?.error || data?.message || '请求失败');
   return data;
 }
@@ -47,7 +53,10 @@ async function readStream(res,onEvent) {
 
 export const api = {
   access:()=>request('/access'),
-  login:code=>request('/access/login','POST',{code}),
+  login:credentials=>request('/access/login','POST',credentials),
+  setup:credentials=>request('/access/setup','POST',credentials),
+  auth:()=>request('/access/auth'),
+  updateAuth:values=>request('/access/auth','PUT',values),
   logout:()=>request('/access/logout','POST',{}),
   network:()=>request('/access/settings'),
   updateNetwork:values=>request('/access/settings','PUT',values),

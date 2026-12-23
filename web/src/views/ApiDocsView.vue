@@ -3,7 +3,9 @@ import { computed, onMounted, ref, watch } from 'vue';
 import {useRoute} from 'vue-router';
 import { BookOpen, Braces, Check, Copy, Download, Play, ShieldCheck, Wifi } from 'lucide-vue-next';
 import WorkspacePage from '../WorkspacePage.vue';
+import SecretInput from '../SecretInput.vue';
 import { copyText } from '../ui.js';
+import {loginRequired} from '../api.js';
 
 const props=defineProps({workspace:Object});
 const w=props.workspace;
@@ -13,7 +15,7 @@ const route=useRoute();
 const endpoints={'GET /v1/models':'models','POST /api/v1/rewrite':'rewrite','POST /api/v1/rewrite/batch':'batch'};
 const link=key=>endpoints[key]?'/api-docs/'+endpoints[key]:'/api-docs';
 const requestBody=ref(''),responseBody=ref(''),responseStatus=ref(''),apiKey=ref(''),running=ref(false),language=ref('curl');
-const base=computed(()=>spec.value?.servers?.[0]?.url||window.location.origin);
+const base=window.location.origin;
 const methods=['GET','POST','PUT','DELETE','PATCH'];
 const operations=computed(()=>{
   const out=[];
@@ -59,7 +61,7 @@ const groups=computed(()=>{
   return [...map.entries()];
 });
 const methodClass=method=>method.toLowerCase();
-const endpointBase=computed(()=>base.value.replace(/\/$/,'')+active.value?.path);
+const endpointBase=computed(()=>base+active.value?.path);
 function model(){return w.channel?.routeName||w.generalChannels?.[0]?.model||'YOUR_MODEL'}
 function exampleFor(item){
   const raw=item?.operation?.requestBody?.content?.['application/json']?.example;
@@ -109,7 +111,7 @@ const snippets=computed(()=>{
   };
 });
 const snippet=computed(()=>snippets.value[language.value]||'');
-function copyOpenApi(){return copyText(base.value+'/openapi.json','已复制 OpenAPI 文档地址');}
+function copyOpenApi(){return copyText(base+'/openapi.json','已复制 OpenAPI 文档地址');}
 onMounted(loadSpec);
 </script>
 
@@ -135,7 +137,12 @@ onMounted(loadSpec);
       <div class="api-grid">
         <aside class="api-menu" aria-label="API 端点">
           <div v-if="trustedNoKey" class="api-key"><ShieldCheck/><span><b>免密调用</b><small>当前地址无需 API Key。仅限可信内网使用。</small></span></div>
-          <label v-else class="api-key"><ShieldCheck/><span><b>访问凭证</b><small>填写工作台提供的 API Key，程序会自动加上 Bearer 前缀。</small><input v-model="apiKey" type="password" autocomplete="off" :placeholder="keyRequired?'请输入 API Key':'本机默认可留空'" aria-label="API Key"/></span></label>
+          <div v-else class="api-key"><ShieldCheck/><span>
+            <label for="docs-api-key"><b>访问凭证</b></label>
+            <small>填写工作台提供的 API Key，程序会自动加上 Bearer 前缀。</small>
+            <SecretInput id="docs-api-key" label="API Key" v-model="apiKey" autocomplete="off" :disabled="running"
+              :placeholder="keyRequired?'请输入 API Key':'本机默认可留空'" aria-label="API Key"/>
+          </span></div>
           <section v-for="[group,items] in groups" :key="group">
             <h3>{{group}}</h3>
             <button v-for="item in items" :key="item.key" class="endpoint-link" :class="{active:active===item}"
@@ -183,7 +190,8 @@ onMounted(loadSpec);
           </div>
           <div class="doc-block security-note">
             <h3><ShieldCheck/>认证与部署</h3>
-            <p>本机默认免 Key。启用 <code>XIAOYU_TRUST_LAN</code> 后，私有 IPv4 设备也可免密调用。若显式配置 <code>XIAOYU_API_KEY</code>，所有客户端均需发送 <code>Authorization: Bearer &lt;API Key&gt;</code>。普通访问码模式下，请使用独立的局域网 API Key。</p>
+            <p v-if="loginRequired">已开启登录鉴权。在「设置 → 登录与安全」中管理 API Key。包括本机在内的所有客户端都需发送 <code>Authorization: Bearer &lt;API Key&gt;</code>，网页登录状态不能代替密钥。</p>
+            <p v-else>本机默认免 Key。启用 <code>XIAOYU_TRUST_LAN</code> 后，私有 IPv4 设备也可免密调用。若显式配置 <code>XIAOYU_API_KEY</code>，所有客户端均需发送 <code>Authorization: Bearer &lt;API Key&gt;</code>。普通访问码模式下，请使用独立的局域网 API Key。</p>
           </div>
         </main>
       </div>
@@ -199,7 +207,7 @@ onMounted(loadSpec);
 .api-grid{display:grid;grid-template-columns:minmax(220px,270px) minmax(0,1fr);gap:18px;align-items:start}
 .api-menu,.api-detail{min-width:0;border:1px solid #dfe8e9;border-radius:14px;background:#fff;overflow:hidden}
 .api-menu{position:sticky;top:14px;padding:13px}.api-menu section{display:grid;gap:4px;margin:16px 0}.api-menu section h3{margin:0 0 4px;padding:0 7px;color:#71808a;font-size:12px;font-weight:650}
-.api-key{display:grid;grid-template-columns:20px minmax(0,1fr);gap:9px;padding:10px;background:#f5f8f9;border-radius:9px;color:#4d636f}.api-key>span{display:grid;gap:5px}.api-key b{font-size:13px}.api-key small{font-size:11px;line-height:1.5}.api-key input{width:100%;min-width:0;padding:6px 8px;border:1px solid var(--line);border-radius:7px;background:#fff;font-size:12px}
+.api-key{display:grid;grid-template-columns:20px minmax(0,1fr);gap:9px;padding:10px;background:#f5f8f9;border-radius:9px;color:#4d636f}.api-key>span{display:grid;grid-template-columns:minmax(0,1fr);gap:5px}.api-key b{font-size:13px}.api-key small{font-size:11px;line-height:1.5}.api-key :deep(input){padding:8px 9px;border:1px solid var(--line);border-radius:7px;background:#fff;font-size:13px}
 .endpoint-link{display:grid;grid-template-columns:44px minmax(0,1fr);justify-content:start;gap:8px;width:100%;min-height:36px;padding:5px 7px;text-align:left}.endpoint-link code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px}.endpoint-link.active{background:#e9f7f3;color:#067b68}.verb{display:inline-flex;align-items:center;justify-content:center;min-width:43px;padding:2px 5px;border-radius:4px;font-size:10px;font-weight:750;letter-spacing:.2px}.verb.get{color:#1676b8;background:#e9f4fd}.verb.post{color:#07836c;background:#e5f6ef}.verb.put{color:#b36b0a;background:#fff5e1}.verb.delete{color:#b44343;background:#fff0ed}.path{overflow-wrap:anywhere;font-size:13px}
 .api-detail{padding:22px 24px}.operation-head{padding-bottom:18px;border-bottom:1px solid var(--line)}.operation-head>div{display:flex;align-items:center;gap:10px;margin-bottom:9px}.operation-head h2{margin:0 0 5px;font-size:20px}.doc-block{padding:17px 0;border-bottom:1px solid #edf1f2}.doc-block h3{display:flex;align-items:center;gap:7px;margin:0 0 8px;font-size:14px}.doc-block h3 .lucide{width:16px;height:16px;color:#087c69}.field-note{margin-bottom:9px;font-size:12px}
 .request-editor{width:100%;min-height:220px;resize:vertical;padding:12px;border:1px solid #dfe7e8;border-radius:9px;background:#12191d;color:#e6f0ed;font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;tab-size:2}

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {checkApiAccess,isLoopbackAddress} from '../server/core/api-access.js';
 import {openApiDocument} from '../server/core/openapi.js';
 import Fastify from 'fastify';
-import {mkdtempSync,rmSync,existsSync} from 'node:fs';
+import {mkdtempSync,rmSync,existsSync,readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {availableAddresses,installLan} from '../server/core/lan.js';
@@ -12,7 +12,7 @@ import {readServerSlots} from '../server/core/llm.js';
 // 从正式入口注册路由，临时目录隔离文档和渠道。使用 Fastify 注入连接地址，不对外监听。
 test('可信局域网开关对工作台与外部接口使用同一来源边界',async t=>{
   const home=mkdtempSync(join(tmpdir(),'xiaoyu-access-'));
-  const variables=['XIAOYU_HOME','XIAOYU_TRUST_LAN','XIAOYU_API_KEY','XIAOYU_LAN_CODE'];
+  const variables=['XIAOYU_HOME','XIAOYU_TRUST_LAN','XIAOYU_API_KEY','XIAOYU_LAN_CODE','XIAOYU_SETUP_CODE','XIAOYU_PUBLIC_URL'];
   const previous=variables.map(name=>[name,process.env[name]]);
   t.after(()=>{
     for(const [name,value] of previous){
@@ -26,11 +26,13 @@ test('可信局域网开关对工作台与外部接口使用同一来源边界',
   const privateIP='192.168.10.11';
   const publicIP='203.0.113.7';
   let instance=0;
-  async function create(t,flag,{secret='',code='',bind='0.0.0.0'}={}){
+  async function create(t,flag,{secret='',code='',bind='0.0.0.0',setup='',publicUrl=''}={}){
     if(flag===undefined)delete process.env.XIAOYU_TRUST_LAN;
     else process.env.XIAOYU_TRUST_LAN=flag;
     process.env.XIAOYU_API_KEY=secret;
     process.env.XIAOYU_LAN_CODE=code;
+    process.env.XIAOYU_SETUP_CODE=setup;
+    process.env.XIAOYU_PUBLIC_URL=publicUrl;
     const {app,lan}=await import('../server/index.js?access='+ ++instance);
     t.after(()=>app.close());
     t.mock.method(app.server,'address',()=>({port:5678,address:bind}));
@@ -143,6 +145,153 @@ test('可信局域网开关对工作台与外部接口使用同一来源边界',
         assert.equal((await call('/api/v1/rewrite',{ip,headers,method:'POST',payload:{text:'测试'}})).statusCode,403);
       }
     }
+  });
+  await t.test('管理员初始化、穿透域名、会话与 API 独立鉴权、持久化和关闭恢复',async t=>{
+    const setup='temporary-setup-code-for-tests';
+    const publicUrl='https://desk.example.org';
+    const credentials={username:'编辑',password:'only for test 2468'};
+    const config=()=>readFileSync(join(home,'config.json'),'utf8');
+    let call=await create(t,'true',{setup,publicUrl});
+    const post=(path,payload,headers={})=>call('/api/access/'+path,{method:'POST',payload,headers:{origin:publicUrl,...headers}});
+    const update=(payload,cookie)=>call('/api/access/auth',{method:'PUT',payload,headers:{origin:publicUrl,cookie}});
+    const cookie=res=>res.headers['set-cookie'].split(';')[0];
+    const apiHeaders=token=>({authorization:'Bearer '+token});
+    const access=(await call('/api/access')).json();
+    assert.ok(access.setupRequired&&access.loginRequired&&!access.authenticated);
+    for(const url of ['/api/channels','/api/docs','/api/genres','/api/access/auth','/api/access/settings','/openapi.json','/v1/models']){
+      assert.equal((await call(url)).statusCode,401,url);
+    }
+    assert.equal((await post('setup',{...credentials,setupCode:'incorrect'})).statusCode,401);
+    assert.equal((await post('setup',{...credentials,setupCode:setup,password:'short'})).statusCode,400);
+    assert.equal((await post('setup',{...credentials,setupCode:setup},{origin:'https://another.example'})).statusCode,403);
+    const res=await post('setup',{...credentials,setupCode:setup});
+    assert.equal(res.statusCode,200,res.body);
+    const session=cookie(res);
+    assert.match(res.headers['set-cookie'],/HttpOnly; SameSite=Strict; Max-Age=43200; Secure/);
+    const apiKey=res.json().apiKey;
+    assert.ok(apiKey.length>=32);
+    for(const value of [credentials.password,setup,apiKey,session])assert.ok(!config().includes(value));
+    const auth={cookie:session};
+    assert.equal((await post('setup',{...credentials,setupCode:setup},auth)).statusCode,409);
+    assert.equal((await call('/api/access',{headers:auth})).json().local,true);
+    assert.equal((await call('/api/channels',{headers:auth})).statusCode,200);
+    assert.equal((await call('/api/channels',{headers:apiHeaders(apiKey)})).statusCode,401);
+    assert.equal((await call('/api/access/settings',{headers:auth})).json().loginRequired,true);
+    assert.equal((await call('/api/config',{headers:auth})).json().auth,undefined);
+    assert.equal((await call('/api/access/auth',{headers:auth})).json().apiHash,undefined);
+    assert.equal((await call('/api/access/auth',{headers:auth})).json().passwordHash,undefined);
+    assert.equal((await call('/api/channels',{ip:publicIP,headers:{...auth,'x-forwarded-for':privateIP}})).statusCode,403);
+    for(const ip of [privateIP,'127.0.0.1','::1']){
+      assert.equal((await call('/api/docs',{ip})).statusCode,401);
+      assert.equal((await call('/v1/models',{ip,headers:auth})).statusCode,401);
+      assert.equal((await call('/v1/models',{ip,headers:apiHeaders(apiKey)})).statusCode,200);
+      for(const path of ['/v1/chat/completions','/api/v1/rewrite','/api/v1/rewrite/batch']){
+        assert.equal((await call(path,{ip,method:'POST',payload:{},headers:auth})).statusCode,401);
+      }
+    }
+    for(const headers of [auth,apiHeaders(apiKey)]){
+      const spec=(await call('/openapi.json',{headers})).json();
+      assert.equal(spec.servers[0].url,'/');
+      assert.deepEqual(spec.paths['/v1/models'].get.security,[{bearerApiKey:[]}]);
+    }
+    const second=await post('login',credentials,{origin:'https://'+host});
+    assert.equal(second.statusCode,200);
+    assert.equal((await post('login',{code:'unused'})).statusCode,401);
+    assert.equal((await update({action:'disable',currentPassword:'wrong'},session)).statusCode,401);
+    const next={username:'管理员',password:'new password for tests'};
+    const edit=await update({action:'edit',currentPassword:credentials.password,...next},session);
+    assert.equal(edit.statusCode,200);
+    for(const old of [session,cookie(second)]){
+      assert.equal((await call('/api/docs',{headers:{cookie:old}})).statusCode,401);
+    }
+    assert.equal((await post('login',credentials)).statusCode,401);
+    assert.equal((await call('/v1/models',{headers:apiHeaders(apiKey)})).statusCode,200);
+    const currentPassword=next.password;
+    const rotate=await update({action:'rotate',currentPassword},cookie(edit));
+    const fresh=rotate.json().apiKey;
+    assert.ok(fresh&&fresh!==apiKey);
+    assert.equal((await call('/v1/models',{headers:apiHeaders(apiKey)})).statusCode,401);
+    assert.equal((await call('/v1/models',{headers:apiHeaders(fresh)})).statusCode,200);
+    assert.equal((await post('logout',{},{cookie:cookie(edit)})).statusCode,200);
+    assert.equal((await call('/api/docs',{headers:{cookie:cookie(edit)}})).statusCode,401);
+    call=await create(t,'true',{setup,publicUrl,secret:key});
+    assert.equal((await call('/api/access')).json().setupRequired,false);
+    assert.equal((await call('/v1/models',{headers:apiHeaders(fresh)})).statusCode,401);
+    assert.equal((await call('/v1/models',{headers:bearer})).statusCode,200);
+    const again=cookie(await post('login',next));
+    assert.equal((await update({action:'rotate',currentPassword},again)).statusCode,409);
+    assert.equal((await update({action:'disable',currentPassword},again)).statusCode,200);
+    assert.deepEqual((await call('/api/access')).json(),owner);
+    assert.equal((await call('/v1/models')).statusCode,401);
+    call=await create(t,'true',{publicUrl});
+    assert.equal((await call('/v1/models')).statusCode,200);
+    const enable=pw=>call('/api/access/auth',{method:'PUT',payload:{action:'enable',currentPassword:pw}});
+    assert.equal((await enable('wrong')).statusCode,401);
+    const enabled=await enable(currentPassword);
+    assert.equal(enabled.statusCode,200);
+    assert.notEqual(enabled.json().apiKey,fresh);
+    assert.equal((await call('/v1/models',{headers:apiHeaders(fresh)})).statusCode,401);
+    for(let i=0;i<6;i++)assert.equal((await post('login',{username:'编辑',password:'wrong'})).statusCode,401);
+    assert.equal((await post('login',next)).statusCode,429);
+  });
+  await t.test('开启登录后单独开关局域网，重启保留访问范围，回环正常且密钥不变',async t=>{
+    const credentials={username:'管理员',password:'new password for tests'};
+    let call=await create(t,'true');
+    const ip='127.0.0.1';
+    const login=async()=>{
+      const result=await call('/api/access/login',{method:'POST',ip,payload:credentials});
+      assert.equal(result.statusCode,200);
+      return {cookie:result.headers['set-cookie'].split(';')[0]};
+    };
+    let headers=await login();
+    const read=async()=>(await call('/api/access/settings',{ip,headers})).json();
+    const change=(enabled,extra={})=>call('/api/access/settings',{ip,method:'PUT',headers,payload:{enabled,...extra}});
+    const state=await read();
+    assert.equal(state.enabled,true);
+    assert.equal(state.managed,false);
+    assert.equal(state.selectable,false);
+    assert.equal((await call('/api/access/settings',{ip,method:'PUT',payload:{enabled:false}})).statusCode,401);
+    assert.equal((await change(true,{rotate:true})).statusCode,400);
+    assert.equal((await change(true,{rotateApi:true})).statusCode,400);
+    const rotated=await call('/api/access/auth',{ip,method:'PUT',headers,payload:{action:'rotate',currentPassword:credentials.password}});
+    const bearer={authorization:'Bearer '+rotated.json().apiKey};
+    assert.equal((await call('/v1/models',{headers:bearer})).statusCode,200);
+    const off=await change(false);
+    assert.equal(off.statusCode,200);
+    assert.equal(off.json().enabled,false);
+    assert.equal(off.json().loginRequired,true);
+    assert.equal((await call('/api/channels',{ip,headers})).statusCode,200);
+    assert.equal((await call('/v1/models',{ip,headers:bearer})).statusCode,200);
+    assert.equal((await call('/v1/models',{ip})).statusCode,401);
+    for(const url of ['/','/settings/network','/api/access','/api/channels','/v1/models','/openapi.json']){
+      assert.equal((await call(url,{headers:{...headers,...bearer,'x-forwarded-for':ip}})).statusCode,403,url);
+    }
+    assert.equal((await call('/api/v1/rewrite',{method:'POST',headers:bearer,payload:{text:'测试'}})).statusCode,403);
+    assert.equal((await call('/api/access/login',{method:'POST',payload:credentials})).statusCode,403);
+    call=await create(t,'true');
+    headers=await login();
+    assert.equal((await read()).enabled,false);
+    assert.equal((await call('/v1/models',{headers:bearer})).statusCode,403);
+    const on=(await change(true)).json();
+    assert.equal(on.enabled,true);
+    assert.equal(on.code,undefined);
+    assert.equal(on.apiKey,undefined);
+    assert.equal((await call('/api/channels')).statusCode,401);
+    assert.equal((await call('/v1/models')).statusCode,401);
+    assert.equal((await call('/v1/models',{headers:bearer})).statusCode,200);
+    assert.equal((await call('/v1/models',{ip:publicIP,headers:bearer})).statusCode,403);
+    const lanLogin=await call('/api/access/login',{method:'POST',payload:credentials});
+    assert.equal(lanLogin.statusCode,200);
+    const remote={cookie:lanLogin.headers['set-cookie'].split(';')[0]};
+    assert.equal((await call('/api/access/settings',{headers:remote})).json().remote,true);
+    assert.equal((await call('/api/access/settings',{method:'PUT',headers:remote,payload:{enabled:false}})).statusCode,200);
+    assert.equal((await call('/api/docs',{headers:remote})).statusCode,403);
+    call=await create(t,'',{bind:ip});
+    headers=await login();
+    assert.equal((await read()).selectable,true);
+    assert.equal((await read()).enabled,false);
+    assert.equal((await change(true,{address:'0.0.0.0'})).statusCode,400);
+    assert.equal((await call('/api/docs',{headers})).statusCode,403);
   });
 });
 

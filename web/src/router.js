@@ -18,12 +18,12 @@ const routes=[
   {path:'/channels/:purpose(rewrite|general)?/:form(new|edit)?/:id([a-zA-Z0-9_-]+)?',
     name:'channels',component:ChannelsView,meta:{title:'渠道管理'}},
   {path:'/api-docs/:endpoint(models|rewrite|batch)?',name:'api',component:ApiDocsView,meta:{title:'API 文档'}},
-  {path:'/settings/:section(result|network)?',name:'preferences',component:SettingsView,meta:{title:'设置'}},
+  {path:'/settings/:section(result|network|security)?',name:'preferences',component:SettingsView,meta:{title:'设置'}},
   {path:'/:pathMatch(.*)*',redirect:'/'},
 ];
 export const router=createRouter({history:createWebHistory(),routes,sensitive:true});
 export function ownerOnly(route){
-  return route.name==='channels';
+  return route.name==='channels'||route.params.section==='security';
 }
 router.beforeEach(to=>{
   if(remoteDesk.value&&ownerOnly(to))return {path:'/',replace:true};
@@ -31,7 +31,7 @@ router.beforeEach(to=>{
 });
 router.afterEach((to,from,failure)=>{
   if(failure)return;
-  const section={result:'改写与报告',network:'局域网访问'}[to.params.section];
+  const section={result:'改写与报告',network:'局域网访问',security:'登录与安全'}[to.params.section];
   const title=section||to.meta.title;
   document.title=title?title+' · 小鱼写作台':'小鱼写作台';
 });

@@ -1,7 +1,7 @@
 <script setup>
 import {computed,onMounted,ref} from 'vue';
 import {Wifi,Copy,Check,KeyRound,ShieldCheck,RefreshCw,LogOut,Monitor,BookOpen,KeySquare,Eye,EyeOff,Braces} from 'lucide-vue-next';
-import {api,remoteDesk} from '../api.js';
+import {api,remoteDesk,loginRequired} from '../api.js';
 import {copyText} from '../ui.js';
 
 const network=ref(null),address=ref(''),code=ref(''),revealed=ref(false);
@@ -10,25 +10,36 @@ const locationHost=location.host;
 const pending=ref(false),error=ref(''),copied=ref('');
 const enabled=computed(()=>!!network.value?.enabled);
 const trusted=computed(()=>network.value?.trustLan===true);
-const url=computed(()=>remoteDesk.value||network.value?.managed?location.origin+'/':
+const url=computed(()=>loginRequired.value||remoteDesk.value||network.value?.managed?location.origin+'/':
   address.value?'http://'+address.value+':'+network.value.port+'/':'');
 const apiMode=computed(()=>network.value?.apiMode);
 const endpoints=[['模型列表','v1/models'],['聊天补全','v1/chat/completions'],['单篇改写','api/v1/rewrite'],['批量改写','api/v1/rewrite/batch']];
 const options=computed(()=>network.value?.interfaces||[]);
+const chooseInterface=computed(()=>!loginRequired.value||network.value?.selectable);
+const lanUrl=computed(()=>address.value?'http://'+address.value+':'+network.value.port+'/':'');
+const apiBase=computed(()=>enabled.value&&chooseInterface.value&&lanUrl.value&&location.protocol==='http:'?lanUrl.value:url.value);
+const disconnected=ref(false);
+defineEmits(['security']);
 defineExpose({pending});
 async function update(action){
   if(pending.value||remoteDesk.value)return;
   if(action==='rotate'&&!confirm('重置后，旧访问码立即失效，其他设备需重新登录。API Key 保持不变。'))return;
   if(action==='rotateApi'&&apiMode.value==='generated'&&!confirm('旧 API Key 将立即失效，已接入的程序需要更新密钥。网页登录不受影响。'))return;
-  if(action==='disable'&&!confirm('关闭局域网访问会断开连接，并作废自动生成的访问码和 API Key。确定关闭？'))return;
+  if(action==='disable'){
+    const message=!loginRequired.value?'关闭局域网访问会断开连接，并作废自动生成的访问码和 API Key。确定关闭？':
+      network.value.remote?'当前连接也将被断开。请先确认能在服务本机通过回环地址访问。如使用 Docker 网桥，宿主机也可能无法重新连接。确定关闭局域网访问？':
+      '关闭后，局域网设备将无法访问网页和 API。本机登录和 API Key 保持有效。确定关闭？';
+    if(!confirm(message))return;
+  }
   pending.value=true;error.value='';copied.value='';
   try{
     const state=action==='load'?await api.network():await api.updateNetwork({
-      enabled:action!=='disable',address:address.value,rotate:action==='rotate',rotateApi:action==='rotateApi'
+      enabled:action!=='disable',address:chooseInterface.value?address.value:'',rotate:action==='rotate',rotateApi:action==='rotateApi'
     });
     const {code:newCode,apiKey:newKey,...info}=state;
     network.value=info;
-    address.value=state.address||state.interfaces[0]?.address||'';
+    address.value=state.address||(chooseInterface.value?state.interfaces[0]?.address:'')||'';
+    disconnected.value=action==='disable'&&state.remote;
     if(action!=='rotateApi')code.value=newCode||'';
     if(action!=='rotate'||newKey)apiKey.value=newKey||'';
     revealed.value=false;showKey.value=false;
@@ -36,7 +47,8 @@ async function update(action){
   finally{pending.value=false;}
 }
 async function copy(which){
-  const value=which==='code'?code.value:which==='apiKey'?apiKey.value:url.value+(which==='url'?'':which);
+  const value=which==='code'?code.value:which==='apiKey'?apiKey.value:which==='lan'?lanUrl.value:
+    which==='loginApi'?apiBase.value+'v1':url.value+(which==='url'?'':which);
   if(await copyText(value,which==='code'?'已复制访问码':which==='apiKey'?'已复制 API Key':'已复制地址')){
     copied.value=which;
     setTimeout(()=>{if(copied.value===which)copied.value='';},1600);
@@ -52,6 +64,56 @@ onMounted(()=>update('load'));
 
 <template>
   <div class="network">
+    <template v-if="loginRequired">
+      <section>
+        <div class="section-head">
+          <div class="icon-tile"><Wifi/></div>
+          <div class="grow"><h2>允许局域网访问</h2>
+            <p>{{!network?'正在读取访问范围…':enabled?'已允许局域网设备登录工作台和调用 API。':'已关闭局域网访问，仅允许来自回环地址的连接。'}}</p></div>
+          <button role="switch" aria-label="允许局域网访问" class="switch" :aria-checked="enabled"
+            :disabled="pending||!network||disconnected||(!enabled&&chooseInterface&&!address)" @click="update(enabled?'disable':'enable')"><i/></button>
+        </div>
+        <div v-if="disconnected" class="warning" role="status">已关闭局域网访问。请在服务本机重新连接。</div>
+        <div v-if="error" class="warning" role="alert">{{error}} <button v-if="!network" @click="update('load')">重试</button></div>
+        <div v-if="network&&!disconnected" class="details">
+          <template v-if="chooseInterface&&!enabled">
+            <label for="account-interface">监听网卡</label>
+            <div class="field">
+              <select id="account-interface" v-model="address" :disabled="pending||!options.length">
+                <option v-if="!options.length" value="">没有可用的局域网地址</option>
+                <option v-for="item in options" :key="item.address" :value="item.address">{{item.name}} · {{item.address}}</option>
+              </select>
+              <button class="secondary" title="刷新网卡" aria-label="刷新网卡" :disabled="pending" @click="update('load')"><RefreshCw/></button>
+            </div>
+            <p v-if="lanUrl">开启后通过 {{lanUrl}} 登录。</p>
+          </template>
+          <template v-else-if="chooseInterface">
+            <label for="account-lan">局域网地址</label>
+            <div class="field"><input id="account-lan" readonly :value="lanUrl"><button class="secondary" @click="copy('lan')"><Copy/>复制局域网地址</button></div>
+          </template>
+          <template v-else>
+            <h3><Monitor/>服务器监听</h3>
+            <p>部署配置为 <code>HOST={{network.host}}</code>。开关控制来自私有 IPv4 的网页和 API 请求，不更改服务器监听地址。{{enabled?'请使用服务器内网 IP 和端口 '+network.port+' 访问。':''}}</p>
+          </template>
+          <p v-if="network.error" class="warning">{{network.error}}</p>
+        </div>
+        <div class="details">
+          <label for="login-url">当前工作台地址</label>
+          <div class="field"><input id="login-url" readonly :value="url"><button class="secondary" @click="copy('url')"><Copy/>复制地址</button></div>
+          <label for="login-base">OpenAI 兼容地址（Base URL）</label>
+          <div class="field"><input id="login-base" readonly :value="apiBase+'v1'"><button class="secondary" @click="copy('loginApi')"><Copy/>复制 Base URL</button></div>
+        </div>
+        <button class="secondary" @click="$emit('security')"><KeyRound/>管理账号和 API Key</button>
+      </section>
+      <aside>
+        <h3><ShieldCheck/>已启用登录鉴权</h3>
+        <div><KeyRound/><p><b>连接与登录</b>打开局域网访问后，网页仍需管理员登录，API 仍需 Bearer 密钥。此开关不会更换密钥或生成访问码。</p></div>
+        <div><Monitor/><p><b>当前访问地址</b>127.0.0.1 仅在服务本机可用。关闭登录鉴权后，恢复原先的局域网访问策略。</p></div>
+        <div><ShieldCheck/><p><b>使用内网穿透</b>本机代理通过回环地址连接时，关闭局域网不会关闭穿透入口。需要停止外网访问时，请同时停止隧道。</p></div>
+        <div v-if="network?.remote" class="warning"><Wifi/><p>当前连接来自局域网。关闭前请确认有其他方式访问服务本机。</p></div>
+      </aside>
+    </template>
+    <template v-else>
     <section>
       <div class="section-head">
         <div class="icon-tile"><Wifi/></div>
@@ -155,6 +217,7 @@ onMounted(()=>update('load'));
       <div v-if="!trusted"><BookOpen/><p><b>共享文档历史和模型</b>登录设备可以查看历史、保存版本、改写和校对。仅本机可以管理渠道、删除文档和更改访问设置。</p></div>
       <div><KeySquare/><p><b>仅在可信网络使用</b>HTTP 连接未加密。{{trusted?'代理或网关可能使外部请求看起来来自内网，请勿通过它们转发公网流量。':'网页和 API 共用模型额度，请妥善保管两种凭证。'}}</p></div>
     </aside>
+    </template>
   </div>
 </template>
 <style scoped>

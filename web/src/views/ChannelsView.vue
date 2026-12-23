@@ -8,6 +8,7 @@ import { normalizeDefaults } from '../../../shared/channels.js';
 import WorkspacePage from '../WorkspacePage.vue';
 import SwitchSetting from './SwitchSetting.vue';
 import ModelPicker from './ModelPicker.vue';
+import SecretInput from '../SecretInput.vue';
 
 const {workspace:w}=defineProps({workspace:Object});
 const route=useRoute(),router=useRouter();
@@ -247,8 +248,11 @@ async function test(id) {
         <p class="help" v-else>用于文章校对、原文对照等业务。改写时不会调用这个渠道。</p>
         <label>渠道名称<input v-model.trim="form.name" :placeholder="form.purpose==='rewrite'?'例如 本机改写服务':'例如 DeepSeek 官方'" required></label>
         <label>接口地址<input v-model.trim="form.baseUrl" type="url" required placeholder="http://127.0.0.1:8080/v1"></label>
-        <label>API Key<input v-model.trim="form.apiKey" type="password" autocomplete="new-password"
-          :placeholder="form.hasKey && !changedAddress ? '已配置，留空沿用原密钥' : '本地模型可留空'"></label>
+        <div class="channel-secret">
+          <label for="channel-api-key">API Key</label>
+          <SecretInput id="channel-api-key" label="API Key" v-model.trim="form.apiKey" autocomplete="new-password" :disabled="busy"
+            :placeholder="form.hasKey && !changedAddress ? '已配置，留空沿用原密钥' : '本地模型可留空'"/>
+        </div>
         <small v-if="changedAddress && !form.apiKey" class="key-note">接口地址已更改，保存时会移除旧密钥。如需认证，请填写新密钥。</small>
         <ModelPicker v-model="form.model" :models="models" :loading="fetching" :disabled="busy"
           :error="listError" @refresh="loadModels" />
@@ -397,6 +401,7 @@ async function test(id) {
 .item>button {justify-self:start;color:var(--accent)}
 form{max-width:800px;border:1px solid var(--line);border-radius:14px;padding:22px;background:white}
 .channel-fields { gap:16px; }
+.channel-secret{display:grid;grid-template-columns:minmax(0,1fr);gap:7px}
 .key-note { color:#895907; }
 .optional { border-block:1px solid var(--line); padding:12px 0; }
 .optional small { margin-left:8px; }

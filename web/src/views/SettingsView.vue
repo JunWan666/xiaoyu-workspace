@@ -1,9 +1,11 @@
 <script setup>
 import {computed,ref} from 'vue';
 import {useRoute,useRouter} from 'vue-router';
-import {Monitor,FileDiff,Wifi,Check,RotateCcw,Minus,Plus,Eye,ArrowDownUp,Type,ChartNoAxesColumn,LetterText,ChevronRight} from 'lucide-vue-next';
+import {Monitor,FileDiff,Wifi,Check,RotateCcw,Minus,Plus,Eye,ArrowDownUp,Type,ChartNoAxesColumn,LetterText,ChevronRight,ShieldCheck} from 'lucide-vue-next';
 import WorkspacePage from '../WorkspacePage.vue';
 import NetworkSettings from './NetworkSettings.vue';
+import SecuritySettings from './SecuritySettings.vue';
+import {loginRequired} from '../api.js';
 import {editorDefaults} from '../useEditorPreferences.js';
 import {estimateModes} from '../../../shared/rewrite.js';
 import {notify} from '../ui.js';
@@ -12,12 +14,13 @@ const {workspace:w}=defineProps({workspace:Object});
 defineEmits(['close']);
 const prefs=w.preferences;
 const route=useRoute(),router=useRouter();
-const section=computed(()=>route.params.section||'editor'),network=ref(null);
+const section=computed(()=>route.params.section||'editor'),network=ref(null),security=ref(null);
 function selectSection(key){router.push(key==='editor'?'/settings':'/settings/'+key);}
 const categories=[
   ['editor','编辑器',Monitor,'显示、并发与跟随'],
   ['result','改写与报告',FileDiff,'修订、排版与扫描'],
   ['network','局域网访问',Wifi,'网页与 API 连接'],
+  ...(!w.remoteDesk?[['security','登录与安全',ShieldCheck,'账号与密钥']]:[]),
 ];
 const sampleLines=['把视频转成文字稿','','想找视频里的某一句话，直接搜关键词就行。','','点一下搜索结果旁边的时间戳，就能回到视频里接着看。'];
 const groups={
@@ -46,7 +49,7 @@ const groups={
   ],
 };
 const changed=computed(()=>Object.keys(editorDefaults).some(k=>prefs[k]!==editorDefaults[k]));
-const busy=computed(()=>!!network.value?.pending);
+const busy=computed(()=>!!network.value?.pending||!!security.value?.pending);
 const executionHint=computed(()=>{
   if(!w.segmented)return '当前是五档模式，批次并发由改写参数控制。此设置在逐段模式下生效。';
   if(prefs.creationMode==='sequential')return '每次只处理一个片段，完成后再开始下一段，方便跟随阅读。';
@@ -139,8 +142,9 @@ function reset(){
           </div>
         </aside>
       </div>
-      <KeepAlive><NetworkSettings v-if="section==='network'" ref="network" class="lan-panel"/></KeepAlive>
-      <div v-if="section!=='network'" class="pref-info">
+      <KeepAlive :key="loginRequired"><NetworkSettings v-if="section==='network'" ref="network" class="lan-panel" @security="selectSection('security')"/></KeepAlive>
+      <SecuritySettings v-if="section==='security'" ref="security" class="lan-panel"/>
+      <div v-if="groups[section]" class="pref-info">
         <span role="status" :class="{warning:!w.preferencesSaved}"><Check v-if="w.preferencesSaved"/>{{w.preferencesSaved?'偏好自动保存在此浏览器':'设置只在本次使用中生效'}}</span>
         <button title="恢复编辑器和改写偏好，不改变网络设置" :disabled="!changed" @click="reset"><RotateCcw/>恢复默认</button>
       </div>

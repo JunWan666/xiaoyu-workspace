@@ -169,7 +169,7 @@ test.beforeAll(async () => {
   await once(mock, 'listening');
   const baseUrl = 'http://127.0.0.1:' + mock.address().port;
   writeFileSync(join(home,'config.json'),JSON.stringify({ channels:[{ name:'测试渠道', model:'mock-segmented-alias',purpose:'rewrite',maxConcurrency:4, baseUrl, id:'local', isDefault:true }] }));
-  server = spawn(process.execPath, ['server/index.js'], { windowsHide:true, env:{...process.env, XIAOYU_HOME:home, XIAOYU_API_KEY:'', XIAOYU_LAN_CODE:'', XIAOYU_TRUST_LAN:'', PORT:'0', HOST:'127.0.0.1'} });
+  server = spawn(process.execPath, ['server/index.js'], { windowsHide:true, env:{...process.env, XIAOYU_HOME:home, XIAOYU_API_KEY:'', XIAOYU_LAN_CODE:'', XIAOYU_TRUST_LAN:'', XIAOYU_SETUP_CODE:'', XIAOYU_PUBLIC_URL:'', PORT:'0', HOST:'127.0.0.1'} });
   server.stderr.on('data', d => console.error(String(d)));
   const [line] = await Promise.race([once(server.stdout,'data'),once(server,'exit').then(()=>{throw Error('测试服务启动失败，请先释放 5678。')})]);
   origin = String(line).trim().split(' ').at(-1).replace('localhost','127.0.0.1');
@@ -192,6 +192,25 @@ test.beforeEach(async ({page},info) => {
   await expect(page.getByRole('button',{name:'自动识别'})).toBeEnabled();
 });
 test.afterEach(()=>expect(errors).toEqual([]));
+
+async function checkSecretToggle(page,label){
+  const field=page.getByLabel(label,{exact:true});
+  const name=label==='API Key'?' API Key':label;
+  const show=page.getByRole('button',{name:'显示'+name,exact:true});
+  const hide=page.getByRole('button',{name:'隐藏'+name,exact:true});
+  const value=await field.inputValue();
+  await expect(field).toHaveAttribute('type','password');
+  await expect(show).toHaveAttribute('type','button');
+  await expect(show).toHaveAttribute('aria-controls',await field.getAttribute('id'));
+  expect(await field.evaluate(el=>parseFloat(getComputedStyle(el).paddingRight))).toBeGreaterThanOrEqual(40);
+  await show.click();
+  await expect(field).toHaveAttribute('type','text');
+  await expect(field).toHaveValue(value);
+  await expect(page.locator('.secret-input input[type=text]')).toHaveCount(1);
+  await hide.click();
+  await expect(field).toHaveAttribute('type','password');
+  await expect(field).toHaveValue(value);
+}
 test('教程导入、流式还原 Markdown、持久化、分支版本和移动端', async ({page}, testInfo) => {
   const click = name => page.getByRole('button',{name,exact:true}).click({timeout:3500});
   const left = page.getByRole('textbox',{name:'原文'});
@@ -1672,9 +1691,62 @@ test('页面地址支持深链接、刷新、前进后退和子菜单定位',asy
     await page.goForward();
     await expect(btn('打开版本')).toBeVisible();
   }finally{await request.delete(origin+'/api/docs/'+doc.id);}
+  await page.goto(origin+'/settings/security');
+  await expect(btn('登录与安全')).toHaveAttribute('aria-pressed','true');
+  await expect(page).toHaveTitle('登录与安全 · 小鱼写作台');
   await page.goto(origin+'/unknown-page');
   await path('/');
   await active('文章创作');
+});
+
+test('登录时局域网开关可选择网卡、取消关闭并保留账号密钥',async({page},testInfo)=>{
+  const btn=name=>page.getByRole('button',{name,exact:true});
+  const share=page.getByRole('switch',{name:'允许局域网访问'});
+  const updates=[];
+  let state={loginRequired:true,enabled:false,managed:false,port:5678,host:'127.0.0.1',selectable:true,apiMode:'account',
+    interfaces:[{name:'以太网',address:'192.168.10.32'},{name:'无线',address:'10.0.0.30'}]};
+  await page.route('**/api/access',r=>r.fulfill({json:{local:true,authenticated:true,loginRequired:true,enabled:state.enabled}}));
+  await page.route('**/api/access/settings',r=>{
+    if(r.request().method()==='PUT'){
+      const body=r.request().postDataJSON();
+      updates.push(body);
+      state={...state,enabled:body.enabled,address:body.enabled?body.address:''};
+    }
+    return r.fulfill({json:state});
+  });
+  await page.goto(origin+'/settings/network');
+  await expect(share).toHaveAttribute('aria-checked','false');
+  await page.getByLabel('监听网卡').selectOption('10.0.0.30');
+  await share.click();
+  await expect(share).toHaveAttribute('aria-checked','true');
+  await expect(page.getByLabel('局域网地址',{exact:true})).toHaveValue('http://10.0.0.30:5678/');
+  await expect(page.getByLabel('OpenAI 兼容地址（Base URL）')).toHaveValue('http://10.0.0.30:5678/v1');
+  await expect(btn('重置访问码')).toHaveCount(0);
+  await expect(btn('重置 API Key')).toHaveCount(0);
+  await page.reload();
+  await expect(share).toHaveAttribute('aria-checked','true');
+  for(const width of [1440,320]){
+    await page.setViewportSize({width,height:860});
+    expect(await page.locator('.page-body').evaluate(el=>el.scrollWidth-el.clientWidth)).toBeLessThanOrEqual(1);
+    await page.screenshot({path:testInfo.outputPath('login-lan-'+width+'.png')});
+  }
+  page.once('dialog',d=>d.dismiss());
+  await share.click();
+  await expect(share).toHaveAttribute('aria-checked','true');
+  page.once('dialog',d=>d.accept());
+  await share.click();
+  await expect(share).toHaveAttribute('aria-checked','false');
+  expect(updates.map(x=>x.enabled)).toEqual([true,false]);
+  expect(updates.every(x=>!x.rotate&&!x.rotateApi)).toBe(true);
+  state={...state,host:'0.0.0.0',selectable:false,interfaces:[]};
+  await page.reload();
+  await expect(share).toBeEnabled();
+  await expect(page.getByLabel('监听网卡')).toHaveCount(0);
+  await share.click();
+  await expect(share).toHaveAttribute('aria-checked','true');
+  await expect(page.getByText('HOST=0.0.0.0')).toBeVisible();
+  await btn('管理账号和 API Key').click();
+  await expect(page).toHaveURL(origin+'/settings/security');
 });
 
 test('主导航直接切换页面，保留工作区和批量列表，不重复标题和编辑器操作',async({page})=>{
@@ -2156,12 +2228,16 @@ test('局域网登录后可用创作、校对，退出后重新显示访问码�
   await expect(input).toBeVisible();
   await page.screenshot({path:testInfo.outputPath('lan-login.png')});
   await input.fill('temporary-demo-value');
+  await checkSecretToggle(page,'局域网访问码');
   await btn('进入工作台').click();
   await expect(btn('文章创作')).toBeVisible();
   await expect(btn('渠道管理')).toHaveCount(0);
   await page.goto(origin+'/channels/general');
   await expect(page).toHaveURL(origin+'/');
   await expect(btn('渠道管理')).toHaveCount(0);
+  await page.goto(origin+'/settings/security');
+  await expect(page).toHaveURL(origin+'/');
+  await expect(page.getByRole('switch',{name:'登录鉴权'})).toHaveCount(0);
   await btn('文章校对').click();
   await expect(page.getByRole('textbox',{name:'待校对稿'})).toBeVisible();
   await btn('设置').click();
@@ -2545,4 +2621,183 @@ test('全篇和本段流式改写中自动跟随开关始终可见并可临时�
  await button('停止重写').click({timeout:2000});
  await expect(right).toHaveValue(before);
  await expect(control).toHaveAttribute('aria-pressed','true');
+});
+
+test('小窗口登录、初始化与密钥输入完整可见，切换显隐不会提交表单',async({page},testInfo)=>{
+  const btn=name=>page.getByRole('button',{name,exact:true});
+  for(const path of ['/channels/rewrite/new','/api-docs']){
+    await page.goto(origin+path);
+    await page.getByLabel('API Key',{exact:true}).fill('example-token-for-ui-check');
+    await checkSecretToggle(page,'API Key');
+  }
+  let setup=false,submissions=0;
+  await page.route('**/api/access',r=>r.fulfill({json:{loginRequired:true,setupRequired:setup,authenticated:false,local:false,enabled:false}}));
+  await page.route('**/api/access/login',r=>{
+    submissions++;
+    return r.fulfill({status:401,json:{error:'用户名或密码不正确。'}});
+  });
+  for(const first of [false,true]){
+    setup=first;
+    await page.reload();
+    const submit=btn(first?'创建管理员并登录':'登录');
+    await expect(submit).toBeVisible();
+    const sizes=first?[[320,480],[390,667],[524,516],[667,375]]:[[320,480],[524,516],[667,375],[568,320]];
+    for(const [width,height] of sizes){
+      await page.setViewportSize({width,height});
+      const card=await page.locator('.gate form').boundingBox();
+      expect(card.y).toBeGreaterThanOrEqual(0);
+      expect(card.y+card.height).toBeLessThanOrEqual(height);
+      expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      await expect(submit).toBeInViewport({ratio:1});
+      if(width===524||width===667)await page.screenshot({path:testInfo.outputPath((first?'setup-':'login-')+width+'.png')});
+    }
+    if(!first){
+      await page.getByLabel('用户名',{exact:true}).fill('editor');
+      const field=page.getByLabel('密码',{exact:true});
+      await field.fill('test input with more characters than fit in the password field');
+      await checkSecretToggle(page,'密码');
+      expect(submissions).toBe(0);
+      await btn('显示密码').focus();
+      await page.keyboard.press('Space');
+      await expect(field).toHaveAttribute('type','text');
+      await submit.click();
+      await expect(page.getByRole('alert')).toContainText('用户名或密码不正确');
+      await expect(field).toHaveAttribute('type','password');
+      expect(submissions).toBe(1);
+    }
+  }
+  await page.setViewportSize({width:320,height:360});
+  const submit=btn('创建管理员并登录');
+  await submit.scrollIntoViewIfNeeded();
+  await expect(submit).toBeInViewport({ratio:1});
+  await page.evaluate(()=>window.scrollTo(0,0));
+  await expect(page.getByRole('heading',{name:'创建管理员'})).toBeInViewport({ratio:1});
+});
+
+test('无桌面首次初始化需要服务器初始化码，输入一致的密码后创建管理员',async({page},testInfo)=>{
+  let created=false;
+  await page.route('**/api/access',route=>route.fulfill({json:{
+    loginRequired:true,setupRequired:!created,authenticated:created,local:created,enabled:true
+  }}));
+  await page.route('**/api/access/setup',route=>{
+    const body=route.request().postDataJSON();
+    created=body.setupCode==='setup for tests only'&&body.username==='admin'&&body.password==='test-password';
+    return route.fulfill(created?{json:{apiKey:'temporary-key'}}:{status:401,json:{error:'初始化码不正确。'}});
+  });
+  await page.setViewportSize({width:390,height:810});
+  await page.reload();
+  await expect(page.getByRole('heading',{name:'创建管理员'})).toBeVisible();
+  await page.screenshot({path:testInfo.outputPath('setup.png')});
+  await page.getByLabel('初始化码',{exact:true}).fill('setup for tests only');
+  await page.getByLabel('用户名',{exact:true}).fill('admin');
+  await page.getByLabel('密码',{exact:true}).fill('test-password');
+  await page.getByLabel('确认密码',{exact:true}).fill('not-matching');
+  for(const field of ['初始化码','密码','确认密码'])await checkSecretToggle(page,field);
+  await page.getByRole('button',{name:'创建管理员并登录'}).click();
+  await expect(page.getByRole('alert')).toContainText('密码不一致');
+  await page.getByLabel('确认密码',{exact:true}).fill('test-password');
+  await page.getByRole('button',{name:'创建管理员并登录'}).click();
+  await expect(page.getByLabel('新 API Key',{exact:true})).toHaveValue('temporary-key');
+  await page.getByRole('button',{name:'进入工作台'}).click();
+  await expect(page.getByRole('button',{name:'渠道管理'})).toBeVisible();
+});
+
+test('登录与安全能创建管理员、改名、改密、重置密钥、退出、关闭并重启鉴权',async({page,browser,request},testInfo)=>{
+  test.setTimeout(45000);
+  const btn=(name,p=page)=>p.getByRole('button',{name,exact:true});
+  const input=(name,p=page)=>p.getByLabel(name,{exact:true});
+  const toggle=page.getByRole('switch',{name:'登录鉴权'});
+  const security=async()=>{await btn('设置').click();await btn('登录与安全').click();};
+  const password='test-account-2026',nextPassword='another test password';
+  const login=async(p,user,pass)=>{
+    await input('用户名',p).fill(user);
+    await input('密码',p).fill(pass);
+    await btn('登录',p).click();
+  };
+  await security();
+  await toggle.click();
+  await expect(btn('创建并开启登录')).toBeVisible();
+  await page.screenshot({path:testInfo.outputPath('account.png')});
+  await input('用户名').fill('editor');
+  await input('密码').fill(password);
+  await input('确认密码').fill(password);
+  await checkSecretToggle(page,'密码');
+  await checkSecretToggle(page,'确认密码');
+  await btn('创建并开启登录').click();
+  await expect(toggle).toHaveAttribute('aria-checked','true');
+  const key=await input('新 API Key').inputValue();
+  expect(key.length).toBeGreaterThanOrEqual(32);
+  const models=k=>request.get(origin+'/v1/models',{headers:k?{authorization:'Bearer '+k}:{}});
+  expect((await models()).status()).toBe(401);
+  expect((await models(key)).status()).toBe(200);
+  for(const width of [1440,390,320]){
+    await page.setViewportSize({width,height:900});
+    expect(await page.locator('.page-body').evaluate(el=>el.scrollWidth-el.clientWidth)).toBeLessThanOrEqual(1);
+    if(width!==390)await page.screenshot({path:testInfo.outputPath('account-'+width+'.png')});
+  }
+  await page.setViewportSize({width:1340,height:840});
+  const other=await browser.newPage();
+  try{
+    await other.goto(origin+'/channels/general');
+    await expect(btn('渠道管理',other)).toHaveCount(0);
+    await expect(btn('登录',other)).toBeVisible();
+    await other.screenshot({path:testInfo.outputPath('login.png')});
+    await login(other,'editor',password);
+    await expect(btn('渠道管理',other)).toBeVisible();
+    await expect(btn('通用渠道',other)).toHaveAttribute('aria-pressed','true');
+    await expect(other).toHaveURL(origin+'/channels/general');
+    await btn('修改账号').click();
+    await input('用户名').fill('new-editor');
+    await input('当前密码').fill(password);
+    await btn('保存修改').click();
+    await expect(page.getByText('new-editor',{exact:true})).toBeVisible();
+    await other.reload();
+    await expect(btn('登录',other)).toBeVisible();
+    await login(other,'new-editor',password);
+    await expect(btn('渠道管理',other)).toBeVisible();
+    await btn('修改账号').click();
+    await input('当前密码').fill(password);
+    await input('新密码').fill(nextPassword);
+    await input('确认新密码').fill(nextPassword);
+    for(const field of ['当前密码','新密码','确认新密码'])await checkSecretToggle(page,field);
+    await btn('保存修改').click();
+    await expect(btn('修改账号')).toBeVisible();
+    await other.reload();
+    await login(other,'new-editor',password);
+    await expect(other.getByRole('alert')).toContainText('用户名或密码不正确');
+  }finally{await other.close();}
+  await btn('重置 API Key').click();
+  await input('当前密码').fill(nextPassword);
+  await btn('确认重置 API Key').click();
+  await expect(input('新 API Key')).not.toHaveValue(key);
+  const fresh=await input('新 API Key').inputValue();
+  expect((await models(key)).status()).toBe(401);
+  expect((await models(fresh)).status()).toBe(200);
+  await btn('局域网访问').click();
+  await expect(page.getByText('已启用登录鉴权',{exact:true})).toBeVisible();
+  const share=page.getByRole('switch',{name:'允许局域网访问'});
+  await expect(share).toHaveAttribute('aria-checked','false');
+  await expect(input('监听网卡')).toBeVisible();
+  await expect(btn('重置访问码')).toHaveCount(0);
+  await expect(btn('生成 API Key')).toHaveCount(0);
+  await expect(input('当前工作台地址')).toHaveValue(origin+'/');
+  await btn('管理账号和 API Key').click();
+  await expect(input('新 API Key')).toHaveCount(0);
+  await btn('退出登录').click();
+  await expect(btn('登录')).toBeVisible();
+  await login(page,'new-editor',nextPassword);
+  await expect(btn('渠道管理')).toBeVisible();
+  await expect(page).toHaveURL(origin+'/settings/security');
+  for(const enable of [false,true,false]){
+    if(!await toggle.count())await security();
+    await toggle.click();
+    await input('当前密码').fill(nextPassword);
+    await btn(enable?'开启登录鉴权':'关闭登录鉴权').click();
+    if(enable)await expect(toggle).toHaveAttribute('aria-checked','true');
+    else {
+      await expect(toggle).toHaveAttribute('aria-checked','false');
+      await expect(btn('登录与安全')).toHaveAttribute('aria-pressed','true');
+    }
+    expect((await models()).status()).toBe(enable?401:200);
+  }
 });

@@ -34,6 +34,7 @@ const DIST = path.join(ROOT, 'web', 'dist');
 const app = Fastify({ logger: false, trustProxy:false, bodyLimit: 20 * 1024 * 1024 });
 const lan=installLan(app,{loadConfig,saveConfig,managedLanKey,
   trustLan:/^(?:1|true)$/i.test(process.env.XIAOYU_TRUST_LAN?.trim() || ''),
+  setupCode:process.env.XIAOYU_SETUP_CODE?.trim(),publicUrl:process.env.XIAOYU_PUBLIC_URL?.trim(),
   envCode:process.env.XIAOYU_LAN_CODE?.trim(),envKey:process.env.XIAOYU_API_KEY?.trim()});
 
 app.addHook('onRequest',async(req,reply)=>{
@@ -125,7 +126,8 @@ function publicApiModel(model,purpose){
 app.get('/openapi.json',async(req,reply)=>{
   const host=req.headers.host;
   const protocol=req.protocol==='https'?'https':'http';
-  const server=host&&/^[a-z0-9.:[\]-]+(?::\d+)?$/i.test(host)?`${protocol}://${host}`:openApiDocument.servers[0].url;
+  // 使用站点相对地址，避免 HTTPS 穿透时把密钥发送到后端的 HTTP 地址。
+  const server=lan.loginRequired()?'/':host&&/^[a-z0-9.:[\]-]+(?::\d+)?$/i.test(host)?`${protocol}://${host}`:openApiDocument.servers[0].url;
   const required=lan.requiresKey(req);
   const security=required?[{bearerApiKey:[]}]:[];
   const paths=required||lan.trustLan?Object.fromEntries(Object.entries(openApiDocument.paths).map(([path,methods])=>[path,
