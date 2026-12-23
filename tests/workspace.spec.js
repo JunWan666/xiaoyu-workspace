@@ -237,6 +237,7 @@ test('教程导入、流式还原 Markdown、持久化、分支版本和移动�
   await screenshot('results');
   await expect(page.getByRole('button',{name:/仅改选区/})).toBeVisible();
   await click('取消选区');
+  await expect(left).toBeFocused();
   await expect.poll(()=>left.evaluate(el=>el.selectionEnd-el.selectionStart)).toBe(0);
   await expect(left).toHaveValue(article);
   const rewrite=page.locator('.source button.run');

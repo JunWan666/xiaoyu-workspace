@@ -388,6 +388,14 @@ function cancelSelection() {
   if (input.value) input.value.setSelectionRange(input.value.selectionEnd, input.value.selectionEnd);
   selection.value = null;
 }
+function clearEditorSelection() {
+  // 按钮随选区消失时，部分 Chromium 版本会恢复失焦前的选择。先把焦点还给原文。
+  const el=input.value;
+  const top=el.scrollTop;
+  el.focus({preventScroll:true});
+  cancelSelection();
+  el.scrollTop=top;
+}
 watch(() => w.draft, () => { selection.value = null; });
 watch(() => w.running, (running, previous) => {
   if (previous && !running && selection.value) {
@@ -607,7 +615,7 @@ function choose(value) {
     <div class="status-line" :inert="settingsOpen">
       <span v-if="w.paragraphRun"><ScanLine/>正在重写第 {{ w.paragraphRun.paragraph }} 段 · 有改动时自动另存版本</span>
       <span v-else-if="w.running"><ScanLine/>{{percent}}% · 已输出 {{count(w.output)}} 字 · {{elapsedSeconds ? Math.round(w.output.replace(/\s/g,'').length / elapsedSeconds)+' 字/秒' : '正在准备'}}{{following?'':' · 跟随已暂停'}}</span>
-      <span v-else-if="selection && !w.running"><ScanText />{{ scoped ? (noTargets ? '选区内没有黄红片段' : '只改选区内的黄红部分') : w.strip ? "请切换到保留原格式后再改选区" : "仅改选中的 " + (selection.end - selection.start) + " 个字符，选区外原样保留" }} <button class="clear-selection" @click="cancelSelection">取消选区</button></span>
+      <span v-else-if="selection && !w.running"><ScanText />{{ scoped ? (noTargets ? '选区内没有黄红片段' : '只改选区内的黄红部分') : w.strip ? "请切换到保留原格式后再改选区" : "仅改选中的 " + (selection.end - selection.start) + " 个字符，选区外原样保留" }} <button class="clear-selection" @click="clearEditorSelection">取消选区</button></span>
       <span v-else-if="outlining && !noTargets"><ShieldCheck />先提炼事实再改写 · {{ scoped ? '仅改黄红片段 · ' : '' }}每批增加一次模型请求</span>
       <span v-else-if="scoped"><ShieldCheck />{{ noTargets ? '全篇为人工特征，无需改写。取消“仅改黄红”可按普通模式改写。' : '按原文 PDF 改写 · 保留绿色片段及原格式' }}</span>
       <span v-else-if="detected==='html'"><ShieldCheck/>HTML 正文 · 按已选规则保留格式</span>
