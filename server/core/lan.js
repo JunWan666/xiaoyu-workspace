@@ -53,6 +53,25 @@ export function installLan(app,{loadConfig,saveConfig,envCode='',envKey='',trust
   const internal=req=>isLoopbackAddress(req.ip)||privateV4(req.ip);
   const localOwner=req=>account.active()?loginSource(req)&&account.authorized(req):trustLan?internal(req):loopbackOwner(req);
   const requiresKey=req=>account.active()||!!envKey||!localOwner(req);
+  const anonymousTaskClient=req=>!account.active()&&!envKey&&(trustLan||isLoopbackAddress(req.ip));
+  // 仅在 apiAccess 已成功后调用。任务按实际认证方式隔离，忽略免密请求自行附带的头。
+  function taskOwner(req){
+    if(anonymousTaskClient(req))return trustLan?'trusted':'local';
+    const key=req.headers.authorization.replace(/^Bearer\s+/i,'').trim();
+    return digest('rewrite-tasks\0'+key).toString('hex');
+  }
+  function webTaskOwner(req){
+    if(localOwner(req))return account.active()?'web:admin':trustLan?'web:trusted':'web:local';
+    if(!account.active()&&allowed(req)&&authorized(req))return 'web:guest:'+digest(sessionId(req)).toString('hex');
+    return null;
+  }
+  function taskReader(req,web=false){
+    if(web&&!localOwner(req))return null;
+    if(anonymousTaskClient(req))return taskOwner(req);
+    const hash=web?(envKey?digest(envKey).toString('hex'):loadConfig().auth?.apiHash):
+      digest(req.headers.authorization.replace(/^Bearer\s+/i,'').trim()).toString('hex');
+    return hash?digest('web-task-reader\0'+hash).toString('hex'):null;
+  }
   const allowed=req=>!!hash&&privateV4(req.ip)&&(managed||req.raw.socket.localAddress?.replace(/^::ffff:/,'')===address);
   const authorized=req=>{
     const id=sessionId(req);
@@ -145,6 +164,9 @@ export function installLan(app,{loadConfig,saveConfig,envCode='',envKey='',trust
   app.addHook('onClose',async()=>{closeServer(listener);sessions.clear();});
   app.addHook('onRequest',async(req,reply)=>{
     const route=req.routeOptions.url||'';
+    if(route.startsWith('/api/v1/rewrite/tasks')&&anonymousTaskClient(req)&&!sameOrigin(req)){
+      return reply.code(403).send({error:'任务接口仅允许同源网页或直接调用。'});
+    }
     if(account.active()){
       reply.header('cache-control','no-store');
       if(!internal(req))return reply.code(403).send({error:'仅允许回环和私有 IPv4 地址访问。'});
@@ -162,7 +184,7 @@ export function installLan(app,{loadConfig,saveConfig,envCode='',envKey='',trust
     }
     if(!route.startsWith('/api/')||route.startsWith('/api/v1/'))return;
     reply.header('cache-control','no-store');
-    if(req.method!=='GET'&&!sameOrigin(req,account))return reply.code(403).send({error:'请从工作台页面提交。'});
+    if((req.method!=='GET'||route.startsWith('/api/admin/'))&&!sameOrigin(req,account))return reply.code(403).send({error:'请从工作台页面提交。'});
     if(account.active()){
       if(route==='/api/access'||route==='/api/access/login'||route==='/api/access/logout'||
         (route==='/api/access/setup'&&account.pending())||account.authorized(req))return;
@@ -174,6 +196,7 @@ export function installLan(app,{loadConfig,saveConfig,envCode='',envKey='',trust
     if(route==='/api/access/login'||route==='/api/access/logout')return;
     if(!authorized(req))return reply.code(401).send({code:'DESK_LOCKED',error:'请先输入工作台访问码。'});
     const usable=route==='/api/presets'||route==='/api/genres'||
+      route==='/api/batch/tasks'||route.startsWith('/api/batch/tasks/')||
       (req.method==='GET'&&(route==='/api/channels'||route==='/api/channels/status'))||
       route==='/api/proofread'||route==='/api/proofread/rephrase'||
       ((route==='/api/docs'||route.startsWith('/api/docs/'))&&!['DELETE','PATCH'].includes(req.method));
@@ -252,5 +275,5 @@ export function installLan(app,{loadConfig,saveConfig,envCode='',envKey='',trust
       return reply.code(500).send({error:e.code==='EADDRINUSE'?'该地址的端口已被占用，请选择其他网卡。':'无法保存局域网设置，请检查网卡和目录权限。'});
     }finally{updating=false;}
   });
-  return {start,localOwner,apiAccess,trustLan,requiresKey,loginRequired:account.active};
+  return {start,localOwner,apiAccess,taskOwner,webTaskOwner,taskReader,anonymousTaskClient,trustLan,requiresKey,loginRequired:account.active};
 }

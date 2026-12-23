@@ -122,6 +122,101 @@ test('可信局域网开关对工作台与外部接口使用同一来源边界',
     assert.equal((await call('/api/docs/'+doc.id,{method:'DELETE'})).statusCode,200);
     assert.equal((await call('/api/channels/'+id,{method:'DELETE'})).statusCode,200);
   });
+  await t.test('两个批量请求同时提交时各自逐篇执行，共享渠道排队并返回独立速度',async t=>{
+    const call=await create(t,'true');
+    const post=(path,payload)=>call(path,{method:'POST',payload});
+    const channel=(await post('/api/channels',{name:'批量测试',baseUrl:'http://batch.test/v1',model:'test',purpose:'rewrite',maxConcurrency:2})).json();
+    const trace=[],finished=new Map();
+    const {promise,resolve}=Promise.withResolvers();
+    let active=0,peak=0;
+    t.mock.method(globalThis,'fetch',async(url,options)=>{
+      const body=JSON.parse(options.body);
+      const text=body.messages.at(-1).content;
+      const id=text.slice(0,2);
+      trace.push({id,prior:finished.get(id[0]+'甲')||0});
+      peak=Math.max(peak,++active);
+      await promise;
+      await new Promise(r=>setTimeout(r,12));
+      active--;
+      finished.set(id,(finished.get(id)||0)+1);
+      const frames=[{choices:[{delta:{content:text},finish_reason:'stop'}]},{usage:{completion_tokens:10},choices:[]}];
+      return new Response(frames.map(f=>'data: '+JSON.stringify(f)+'\n\n').join('')+'data: [DONE]\n\n');
+    });
+    const path='/api/v1/rewrite/batch';
+    const batch=group=>post(path,{items:['甲','乙'].map(name=>({
+      id:group+name,format:'text',text:Array.from({length:5},(_,i)=>group+name+'第'+i+'段需要逐条核对这些内容。').join('\n')
+    }))});
+    const status=async()=>(await call('/api/channels/status')).json();
+    const jobs=Promise.all([batch('一'),batch('二')]);
+    try{
+      let state;
+      for(let i=0;i<100;i++){
+        state=await status();
+        if(state.rewrite.waiting===2)break;
+        await new Promise(r=>setTimeout(r,5));
+      }
+      assert.deepEqual(state.rewrite,{active:2,capacity:2,waiting:2});
+      assert.deepEqual(state.batches,{active:2,pending:2});
+      assert.equal(state.articles.api,2);
+    }finally{resolve();}
+    for(const result of await jobs){
+      const items=result.json().results;
+      assert.equal(items.length,2);
+      for(const row of items){
+        assert.ok(row.ok);
+        assert.equal(row.result.speed.output_tokens,50);
+        assert.equal(row.result.speed.estimated,false);
+        assert.ok(row.result.speed.tokens_per_second>0);
+      }
+    }
+    assert.equal(trace.length,20);
+    assert.equal(peak,2);
+    assert.ok(trace.filter(x=>x.id.endsWith('乙')).every(x=>x.prior===5));
+    const state=await status();
+    assert.deepEqual(state.batches,{active:0,pending:0});
+    assert.equal(state.rewrite.waiting,0);
+    assert.equal(state.rewrite.active,0);
+    assert.ok(state.rewriteSpeed.tokensPerSecond>0);
+    assert.equal(state.rewriteSpeed.estimated,false);
+    assert.equal((await post(path,{items:Array.from({length:51},()=>({text:'a'}))})).statusCode,400);
+    await call('/api/channels/'+channel.id,{method:'DELETE'});
+  });
+  await t.test('批量同步返回，100 篇整批拒绝，开启历史后第一篇可在第二篇结束前查到',async t=>{
+    const call=await create(t,'true');
+    const post=(path,payload)=>call(path,{method:'POST',payload});
+    const channel=(await post('/api/channels',{name:'历史验证',baseUrl:'http://batch.test/v1',model:'test',purpose:'rewrite',maxConcurrency:1})).json();
+    const second=Promise.withResolvers(),release=Promise.withResolvers();
+    let returned=false,calls=0;
+    t.mock.method(globalThis,'fetch',async(url,options)=>{
+      const content=JSON.parse(options.body).messages.at(-1).content;
+      if(++calls===2){
+        second.resolve();
+        await release.promise;
+      }
+      return new Response('data: '+JSON.stringify({choices:[{delta:{content},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n');
+    });
+    const path='/api/v1/rewrite/batch';
+    const items=Array.from({length:100},(_,i)=>({id:'doc-'+i,title:'批次校验'+i,text:'第'+i+'篇文章需要按输入顺序处理。'}));
+    const history=async()=>(await call('/api/docs')).json().filter(d=>d.title.startsWith('批次校验'));
+    try{
+      assert.equal((await post(path,{items})).statusCode,400);
+      assert.equal(calls,0);
+      const job=post(path,{saveToHistory:true,items:items.slice(0,2)}).then(res=>{returned=true;return res.json();});
+      try{
+        await Promise.race([second.promise,job]);
+        assert.equal(returned,false);
+        assert.deepEqual((await history()).map(d=>d.title),['批次校验0']);
+        assert.equal(returned,false);
+      }finally{release.resolve();}
+      const {results}=await job;
+      assert.deepEqual(results.map(r=>[r.id,r.index,r.ok]),[['doc-0',0,true],['doc-1',1,true]]);
+      assert.ok(results.every(r=>r.result.document_id&&r.result.version_id));
+      assert.equal((await history()).length,2);
+    }finally{
+      await call('/api/channels/'+channel.id,{method:'DELETE'});
+      for(const doc of await history())await call('/api/docs/'+doc.id,{method:'DELETE'});
+    }
+  });
   await t.test('显式 API 密钥优先，管理界面仍免登录，公网及非私有 IPv4 始终拒绝',async t=>{
     for(const secret of ['',key]){
       const call=await create(t,'true',{secret});
@@ -191,6 +286,37 @@ test('可信局域网开关对工作台与外部接口使用同一来源边界',
     assert.equal((await call('/api/access',{headers:auth})).json().local,true);
     assert.equal((await call('/api/channels',{headers:auth})).statusCode,200);
     assert.equal((await call('/api/channels',{headers:apiHeaders(apiKey)})).statusCode,401);
+    const webPath='/api/batch/tasks',apiPath='/api/v1/rewrite/tasks';
+    const submit={method:'POST',payload:{items:[{id:'sample',text:''}]}};
+    assert.equal((await call(webPath,{...submit,headers:apiHeaders(apiKey)})).statusCode,401);
+    assert.equal((await call(webPath,{...submit,headers:{...auth,origin:'https://another.example'}})).statusCode,403);
+    const web=await call(webPath,{...submit,headers:{...auth,origin:publicUrl}});
+    assert.equal(web.statusCode,202);
+    const tid=web.json().task_id,articlePath='/items/'+web.json().items[0].item_task_id;
+    const manager='/api/admin/tasks';
+    const apiBatch=await call(apiPath,{...submit,headers:apiHeaders(apiKey)});
+    assert.equal(apiBatch.statusCode,202);
+    const apiId=apiBatch.json().task_id;
+    for(const [suffix,method] of [['','GET'],['/'+tid,'GET'],['/'+tid+'/items/0','GET'],['/'+tid+'/results','GET'],['/'+tid+'/retry','POST'],['/'+tid+'/cancel','POST'],['/remove','POST']]){
+      const payload=method==='POST'?{ids:[tid]}:undefined;
+      assert.equal((await call(manager+suffix,{headers:apiHeaders(apiKey),method,payload})).statusCode,401);
+      assert.equal((await call(manager+suffix,{headers:{...auth,origin:'https://another.example'},method,payload})).statusCode,403);
+    }
+    const adminList=await call(manager,{headers:auth});
+    assert.equal(adminList.statusCode,200);
+    assert.equal(adminList.headers['cache-control'],'no-store');
+    assert.ok(adminList.json().tasks.some(t=>t.source==='web'&&t.task_id===tid));
+    assert.ok(adminList.json().tasks.some(t=>t.source==='api'&&t.task_id===apiId));
+    for(const word of ['owner','reader','fingerprint',apiKey])assert.ok(!adminList.body.includes(word));
+    assert.equal((await call(manager+'/'+apiId+'/items/0',{headers:auth})).statusCode,200);
+    for(const suffix of ['/'+tid,articlePath,'/'+tid+'/events']){
+      assert.equal((await call(webPath+suffix)).statusCode,401);
+      assert.equal((await call(apiPath+suffix,{headers:auth})).statusCode,401);
+      assert.equal((await call(apiPath+suffix,{headers:apiHeaders(apiKey)})).statusCode,200);
+      assert.equal((await call(webPath+suffix,{headers:auth})).statusCode,200);
+    }
+    assert.ok(!(await call(apiPath,{headers:apiHeaders(apiKey)})).json().tasks.some(task=>task.task_id===tid));
+    assert.equal((await call(apiPath+'/'+tid+'/cancel',{method:'POST',headers:apiHeaders(apiKey)})).statusCode,404);
     assert.equal((await call('/api/access/settings',{headers:auth})).json().loginRequired,true);
     assert.equal((await call('/api/config',{headers:auth})).json().auth,undefined);
     assert.equal((await call('/api/access/auth',{headers:auth})).json().apiHash,undefined);
@@ -228,6 +354,8 @@ test('可信局域网开关对工作台与外部接口使用同一来源边界',
     const rotate=await update({action:'rotate',currentPassword},cookie(edit));
     const fresh=rotate.json().apiKey;
     assert.ok(fresh&&fresh!==apiKey);
+    assert.equal((await call(apiPath+articlePath,{headers:apiHeaders(fresh)})).statusCode,404);
+    assert.equal((await call(webPath+articlePath,{headers:{cookie:cookie(edit)}})).statusCode,200);
     assert.equal((await copy(currentPassword,cookie(edit))).json().apiKey,fresh);
     assert.equal((await call('/v1/models',{headers:apiHeaders(apiKey)})).statusCode,401);
     assert.equal((await call('/v1/models',{headers:apiHeaders(fresh)})).statusCode,200);
@@ -355,6 +483,8 @@ test('局域网登录仅授权写作、读取渠道状态，退出立即失效',
   app.post('/api/channels',async()=>({}));
   app.delete('/api/docs/:id',async()=>({}));
   app.get('/api/channels/status',async()=>({}));
+  app.get('/api/admin/tasks',async()=>({}));
+  app.post('/api/admin/tasks/remove',async()=>({}));
   await lan.start();
   const access=key=>lan.apiAccess({ip:'192.168.10.14',headers:{authorization:'Bearer '+key}});
   assert.equal(access(fileKey),null);
@@ -371,6 +501,8 @@ test('局域网登录仅授权写作、读取渠道状态，退出立即失效',
   assert.equal((await call('GET','/api/access',cookie)).json().authenticated,true);
   assert.equal((await call('GET','/api/docs',cookie)).statusCode,200);
   assert.equal((await call('GET','/api/channels/status',cookie)).statusCode,200);
+  assert.equal((await call('GET','/api/admin/tasks',cookie)).statusCode,403);
+  assert.equal((await call('POST','/api/admin/tasks/remove',cookie,{})).statusCode,403);
   assert.equal((await call('POST','/api/channels',cookie,{})).statusCode,403);
   assert.equal((await call('DELETE','/api/docs/demo',cookie)).statusCode,403);
   assert.equal((await call('GET','/api/access/settings',cookie)).statusCode,403);

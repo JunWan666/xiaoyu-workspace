@@ -320,7 +320,7 @@ function lineIssue(item, line, pattern, aligned) {
 }
 
 // 只发布已经校验的段落。段数不一致时缩小当前批次，不重做已完成的部分。
-export async function rewriteMarkdown(text, { generate, emit, progress, preview, previewInterval=65, previewFromStart=false, signal, selection = null, reportRanges = null, compact = false, intensity = defaultLevel, observe, tutorial = false, retryLight = false, outlineFirst = false, concurrency = 1, segmented = null, html = false, format='auto', rules={} }) {
+export async function rewriteMarkdown(text, { generate, emit, progress, onUnits, preview, previewInterval=65, previewFromStart=false, signal, selection = null, reportRanges = null, compact = false, intensity = defaultLevel, observe, tutorial = false, retryLight = false, outlineFirst = false, concurrency = 1, segmented = null, html = false, format='auto', rules={} }) {
   const { batches:groups, tail, restore, pattern } = planMarkdown(text, selection, reportRanges, html, format, rules);
   const localStats = segmented ? {limited:[],skipped:0,labels:0} : undefined;
   const localItems = segmented ? groups.flat().flatMap(item => {
@@ -352,6 +352,8 @@ export async function rewriteMarkdown(text, { generate, emit, progress, preview,
     }
   }
   const total = batches.reduce((n, batch) => n + batch.length, 0);
+  let finished=0;
+  onUnits?.(finished,total);
   let head = 0, queued = 0, offset = 0, first = 1, stopped = false;
   const jobs = batches.map((batch,index)=>{
     const job = {index, batch, start:first, offset};
@@ -578,6 +580,8 @@ export async function rewriteMarkdown(text, { generate, emit, progress, preview,
       const tone = outline ? await prepareOutline(job) : '';
       job.rows = segmented ? await localParagraph(job) : await rewrite(job,job.batch,tone);
       signal?.throwIfAborted();
+      finished+=job.batch.length;
+      onUnits?.(finished,total);
       if (stopped || job.index !== head) continue;
       while (jobs[head]?.rows) {
         const ready = jobs[head++];

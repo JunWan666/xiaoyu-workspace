@@ -4,6 +4,7 @@ import {normalizeChannel,normalizeDefaults,groupChannels,selectGroup,creationCon
 import {sharedChannels} from './core/rewrite-privacy.js';
 import {router} from './core/router.js';
 import {monitorOutput} from './core/throughput.js';
+import {RewriteTasks} from './core/rewrite-tasks.js';
 import {proofread,rephraseIssue} from './core/proofread.js';
 // index.js — Fastify 服务端：API + SSE 改写流 + 静态 SPA（web/dist）
 import Fastify from 'fastify';
@@ -41,6 +42,7 @@ const lan=installLan(app,{loadConfig,saveConfig,managedLanKey,
 app.addHook('onRequest',async(req,reply)=>{
   if(!/^\/(?:v1|api\/v1)\//.test(req.url))return;
   if(lan.trustLan&&!lan.requiresKey(req))return;
+  if(req.url.startsWith('/api/v1/rewrite/tasks')&&lan.anonymousTaskClient(req))return;
   reply.header('access-control-allow-origin','*');
   reply.header('access-control-allow-methods','GET, POST, OPTIONS');
   reply.header('access-control-allow-headers','Authorization, Content-Type');
@@ -51,6 +53,7 @@ app.addHook('onRequest',async(req,reply)=>{
 router.configure(loadConfig().channels);
 // 按文章计数，另由 router 统计正在推理、等待的片段。批量只计算当前已开始的一篇。
 const articles={api:0,web:0};
+const batches={active:0,pending:0};
 function unavailable(reply,id){
   return reply.code(409).send({code:'MODEL_INACTIVE',error:'改写渠道未配置、已停用或用途不符，请在渠道管理中选择可用模型。'});
 }
@@ -206,25 +209,37 @@ app.post('/v1/chat/completions',{preHandler:apiGuard},async(req,reply)=>{
   }
 });
 
-async function rewriteThroughWorkspace(input,defaults={},signal){
+async function rewriteThroughWorkspace(input,defaults={},signal,worker){
   const body=input||{},settings={...(defaults?.settings||{}),...(body.settings||{})};
   const model=body.model??defaults?.model??rewriteAlias;
   const selected=publicApiModel(model,'rewrite');
   if(selected.error)throw Object.assign(new Error(selected.error),{statusCode:selected.status});
   if(typeof body.text!=='string'||!body.text.trim())throw Object.assign(new Error('text 必须是非空字符串。'),{statusCode:400});
-  if(body.text.length>2_000_000)throw Object.assign(new Error('单篇正文最多 2,000,000 个 UTF-16 字符。'),{statusCode:413});
+  if(!worker?.web&&body.text.length>2_000_000)throw Object.assign(new Error('单篇正文最多 2,000,000 个 UTF-16 字符。'),{statusCode:413});
   const title=typeof body.title==='string'&&body.title.trim()?body.title.trim():`API 改写 ${new Date().toLocaleDateString('sv-SE')}`;
   const mdMode=settings.mdMode==='strip'?'strip':'keep';
   // 使用同一个执行函数，短期 API 请求不创建临时历史，也不缓存流式预览。
   const source={text:body.text,id:newId()};
   const payload={...settings,channelId:rewriteAlias,
     genre:body.genre??settings.genre??'auto',format:body.format??settings.format??'auto',mdMode};
-  const {text,info,elapsedMs,save}=await executeRewrite({mdMode},source,payload,selected.channel,signal);
+  let webDoc;
+  if(worker?.web){
+    webDoc=worker.documentId?getDoc(worker.documentId):createDoc(title,body.text,mdMode,scan(body.text));
+    if(!webDoc)throw Error('源文档已删除，请重新导入文件。');
+    if(!worker.documentId)worker.setDocument(webDoc.id);
+    rewritingDocs.set(webDoc.id,(rewritingDocs.get(webDoc.id)||0)+1);
+  }
+  let result;
+  try{result=await executeRewrite({mdMode},source,payload,selected.channel,signal,null,worker);}
+  finally{if(webDoc)releaseDocument(webDoc.id);}
+  const {text,info,elapsedMs,speed,save}=result;
   signal?.throwIfAborted();
   const output={id:body.id||source.id,object:'rewrite.result',model:rewriteAlias,text,
-    genre:info.genre,format:info.format,duration_ms:elapsedMs};
-  if(body.saveToHistory===true){
-    const doc=createDoc(title,body.text,mdMode,scan(body.text));
+    genre:info.genre,format:info.format,duration_ms:elapsedMs,
+    ...(speed?{speed:{output_tokens:speed.tokens,tokens_per_second:speed.tokensPerSecond,estimated:speed.estimated}}:{})};
+  if(webDoc||body.saveToHistory===true){
+    const doc=webDoc?getDoc(webDoc.id):createDoc(title,body.text,mdMode,scan(body.text));
+    if(!doc)throw Error('源文档已删除');
     const v=save(doc,doc.versions[0].id);
     output.document_id=doc.id;
     output.version_id=v.id;
@@ -235,6 +250,125 @@ function publicRewriteError(reply,error){
   const status=Number.isInteger(error.statusCode)?error.statusCode:502;
   return openAiError(reply,status,String(error.message||error),status===401?'authentication_error':status===503?'service_unavailable_error':'server_error');
 }
+
+// 请求仅负责入队。客户端断开后由任务自己的 AbortController 控制后续改写。
+const tasks=new RewriteTasks(path.dirname(DOCS_DIR),rewriteThroughWorkspace);
+app.addHook('onReady',async()=>tasks.start());
+app.addHook('onClose',async()=>tasks.close());
+const taskPath='/api/v1/rewrite/tasks';
+const webBatchPath='/api/batch/tasks';
+const subscriptions=new Set();
+app.addHook('preClose',async()=>{for(const end of subscriptions)end();});
+
+// 订阅只观察任务。客户端断线不触发任务取消，重连先拿最新快照。
+function taskEvents(owner,req,reply,web){
+  const taskId=req.params.taskId;
+  const initial=tasks.status(owner,taskId);
+  reply.hijack();
+  reply.raw.writeHead(200,{...reply.getHeaders(),'content-type':'text/event-stream; charset=utf-8',
+    'cache-control':'no-store','x-accel-buffering':'no',connection:'keep-alive'});
+  let previous='',lastSent=0,timer;
+  function end(){
+    clearInterval(timer);
+    subscriptions.delete(end);
+    if(!reply.raw.destroyed&&!reply.raw.writableEnded)reply.raw.end();
+  }
+  function publish(state){
+    if(reply.raw.destroyed||reply.raw.writableEnded)return end();
+    if(reply.raw.writableNeedDrain)return;
+    const finished=!state.waiting&&!state.running;
+    const data=JSON.stringify(state);
+    if(data!==previous||finished){
+      reply.raw.write('event: '+(finished?'done':'progress')+'\ndata: '+data+'\n\n');
+      previous=data;
+      lastSent=Date.now();
+    }else if(Date.now()-lastSent>12000){
+      reply.raw.write(': keep-alive\n\n');
+      lastSent=Date.now();
+    }
+    if(finished)end();
+  }
+  timer=setInterval(()=>{
+    try{
+      const valid=web?lan.webTaskOwner(req)===owner:!lan.apiAccess(req)&&
+        tasks.readOwner(lan.taskOwner(req),taskId,lan.taskReader(req))===owner;
+      if(!valid||tasks.suspended)return end();
+      publish(tasks.status(owner,taskId));
+    }catch{end();}
+  },350);
+  subscriptions.add(end);
+  reply.raw.once('close',end);
+  publish(initial);
+}
+
+function taskRoute(method,suffix,handler){
+  for(const web of [false,true]){
+    const prefix=web?webBatchPath:taskPath;
+    app.route({method,url:prefix+suffix,...(!web?{preHandler:apiGuard}:{}),handler:async(req,reply)=>{
+      reply.header('cache-control','no-store');
+      try{
+        if(tasks.suspended)return openAiError(reply,503,'任务队列已暂停，请检查存储空间并重启服务。');
+        let owner=web?lan.webTaskOwner(req):lan.taskOwner(req);
+        if(!owner)return openAiError(reply,403,'请先登录工作台。');
+        if(!web&&method==='GET'&&req.params.taskId){
+          owner=tasks.readOwner(owner,req.params.taskId,lan.taskReader(req));
+        }
+        return handler(owner,req,reply,web);
+      }catch(e){
+        if(e.statusCode)return openAiError(reply,e.statusCode,e.message);
+        return openAiError(reply,500,'无法访问任务数据，请检查存储空间和目录权限。','server_error');
+      }
+    }});
+  }
+}
+taskRoute('POST','',(owner,req,reply,web)=>{
+  const task=tasks.create(owner,req.body,web?lan.taskReader(req,true):null);
+  reply.code(202).header('location',(web?webBatchPath:taskPath)+'/'+task.task_id);
+  return task;
+});
+taskRoute('GET','',owner=>tasks.list(owner));
+taskRoute('GET','/items/:itemTaskId',(owner,req,reply,web)=>
+  tasks.item(owner,req.params.itemTaskId,web?null:lan.taskReader(req)));
+taskRoute('GET','/:taskId',(owner,req)=>tasks.status(owner,req.params.taskId));
+taskRoute('GET','/:taskId/events',taskEvents);
+taskRoute('GET','/:taskId/results',(owner,req)=>{
+  if(req.query.id!==undefined&&typeof req.query.id!=='string')throw Object.assign(Error('只可查询一个文章 id。'),{statusCode:400});
+  return tasks.results(owner,req.params.taskId,req.query.id);
+});
+taskRoute('POST','/:taskId/cancel',(owner,req)=>tasks.cancel(owner,req.params.taskId));
+taskRoute('POST','/:taskId/retry',(owner,req,reply)=>{
+  const task=tasks.retry(owner,req.params.taskId);
+  reply.code(202);
+  return task;
+});
+
+// 统一任务管理属于工作台管理权限，独立于外部 API 的 Bearer 凭证和访客会话。
+function adminTaskRoute(method,suffix,handler){
+  app.route({method,url:'/api/admin/tasks'+suffix,handler:async(req,reply)=>{
+    if(!lan.localOwner(req))return reply.code(403).send({error:'仅工作台管理员可管理任务。'});
+    try{
+      return handler(req);
+    }catch(error){
+      if(error.statusCode)return reply.code(error.statusCode).send({error:error.message});
+      return reply.code(500).send({error:'读取或更新任务失败，请检查存储目录。'});
+    }
+  }});
+}
+adminTaskRoute('GET','',req=>({...tasks.managementList(req.query),suspended:!!tasks.suspended}));
+adminTaskRoute('GET','/:id',req=>tasks.managementDetail(req.params.id));
+adminTaskRoute('GET','/:id/items/:index',req=>{
+  const item=tasks.managementItem(req.params.id,Number(req.params.index));
+  if(item.original===null&&item.document_id){
+    const doc=getDoc(item.document_id);
+    item.original=doc?.versions[0]?.text??null;
+  }
+  return item;
+});
+adminTaskRoute('GET','/:id/results',({params:{id}})=>tasks.results(tasks.managementOwner(id),id));
+adminTaskRoute('POST','/:id/cancel',({params:{id}})=>tasks.cancel(tasks.managementOwner(id),id));
+adminTaskRoute('POST','/:id/retry',({params:{id}})=>tasks.retry(tasks.managementOwner(id),id,{resume:false}));
+adminTaskRoute('POST','/remove',req=>tasks.removeFinished(req.body?.ids));
+
 app.post('/api/v1/rewrite',{preHandler:apiGuard},async(req,reply)=>{
   const controller=new AbortController();
   reply.raw.once('close',()=>controller.abort());
@@ -248,18 +382,28 @@ app.post('/api/v1/rewrite/batch',{preHandler:apiGuard},async(req,reply)=>{
   const results=[];
   const controller=new AbortController();
   reply.raw.once('close',()=>controller.abort());
-  for(let index=0;index<body.items.length;index++){
-    if(controller.signal.aborted)return;
-    const item=body.items[index]||{},id=typeof item.id==='string'&&item.id?item.id:String(index+1);
-    try{
-      const {output}=await rewriteThroughWorkspace({...item,id,model:item.model||body.model,
-        genre:item.genre??body.genre,format:item.format??body.format,
-        saveToHistory:item.saveToHistory??body.saveToHistory,
-        settings:{...(body.settings||{}),...(item.settings||{})}},body,controller.signal);
-      results.push({id,index,ok:true,result:output});
-    }catch(error){results.push({id,index,ok:false,error:{message:String(error.message||error),type:error.statusCode===400?'invalid_request_error':'server_error',code:null}});}
+  let remaining=body.items.length;
+  batches.active++;
+  batches.pending+=remaining;
+  try{
+    for(let index=0;index<body.items.length;index++){
+      if(controller.signal.aborted)return;
+      remaining--;
+      batches.pending--;
+      const item=body.items[index]||{},id=typeof item.id==='string'&&item.id?item.id:String(index+1);
+      try{
+        const {output}=await rewriteThroughWorkspace({...item,id,model:item.model||body.model,
+          genre:item.genre??body.genre,format:item.format??body.format,
+          saveToHistory:item.saveToHistory??body.saveToHistory,
+          settings:{...(body.settings||{}),...(item.settings||{})}},body,controller.signal);
+        results.push({id,index,ok:true,result:output});
+      }catch(error){results.push({id,index,ok:false,error:{message:String(error.message||error),type:error.statusCode===400?'invalid_request_error':'server_error',code:error.statusCode===429?'rate_limit_exceeded':null}});}
+    }
+    return {object:'rewrite.batch',model:rewriteAlias,results};
+  }finally{
+    batches.active--;
+    batches.pending-=remaining;
   }
-  return {object:'rewrite.batch',model:rewriteAlias,results};
 });
 
 // PATCH 风格的渠道更新保留未出现的字段，明确清空时移除旧值。
@@ -320,7 +464,9 @@ app.get('/api/channels/status',async(req,reply)=>{
   reply.header('cache-control','no-store');
   const state=router.status(loadConfig().channels);
   if(!lan.localOwner(req))delete state.channels;
-  return {...state,articles:{...articles,total:articles.api+articles.web}};
+  const asyncBatches=tasks.counts();
+  return {...state,articles:{...articles,total:articles.api+articles.web},
+    batches:{active:batches.active+asyncBatches.active,pending:batches.pending+asyncBatches.pending}};
 });
 
 function saveChannel(req,reply){
@@ -398,6 +544,12 @@ app.post('/api/channels/:cid/test', async (req) => {
 });
 
 // ---------- docs ----------
+const rewritingDocs=new Map();
+function releaseDocument(id){
+  const remaining=rewritingDocs.get(id)-1;
+  if(remaining)rewritingDocs.set(id,remaining);
+  else rewritingDocs.delete(id);
+}
 app.get('/api/docs', async () => listDocs());
 app.post('/api/docs', async (req, reply) => {
   const { title, text, mdMode } = req.body || {};
@@ -421,6 +573,7 @@ app.patch('/api/docs/:id', async (req, reply) => {
   return saveDoc(doc);
 });
 app.delete('/api/docs/:id', async (req, reply) => {
+  if(rewritingDocs.has(req.params.id))return reply.code(409).send({error:'文档正在改写，请完成或停止后再删除。'});
   if (!getDoc(req.params.id)) return reply.code(404).send({ error: '文档不存在' });
   const p = path.join(DOCS_DIR, `${req.params.id}.json`);
   if (fs.existsSync(p)) fs.unlinkSync(p);
@@ -572,6 +725,7 @@ app.post('/api/docs/:id/humanize', async (req, reply) => {
   const controller=new AbortController();
   reply.raw.once('close',()=>controller.abort());
   let send;
+  rewritingDocs.set(doc.id,(rewritingDocs.get(doc.id)||0)+1);
   try{
     const result=await executeRewrite(doc,src,b,ch,controller.signal,()=>{
       send=openEventStream(reply);
@@ -586,6 +740,7 @@ app.post('/api/docs/:id/humanize', async (req, reply) => {
     if(!send)return reply.code(e.statusCode||400).send({error:e.message});
     if(!controller.signal.aborted)send('error',{message:String(e.message||e)});
   }finally{
+    releaseDocument(doc.id);
     controller.abort();
     if(send)reply.raw.end();
   }
