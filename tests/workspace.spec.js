@@ -237,8 +237,11 @@ test('教程导入、流式还原 Markdown、持久化、分支版本和移动�
   await screenshot('results');
   await expect(page.getByRole('button',{name:/仅改选区/})).toBeVisible();
   await click('取消选区');
-  // 快捷键提示随窗口宽度显隐，浏览器对 kbd 前的空格处理也有差异。
-  await page.getByRole('button',{name:/^重新改写/}).click({timeout:3500});
+  await expect.poll(()=>left.evaluate(el=>el.selectionEnd-el.selectionStart)).toBe(0);
+  await expect(left).toHaveValue(article);
+  const rewrite=page.locator('.source button.run');
+  await expect(rewrite).toContainText('重新改写');
+  await rewrite.click();
   await expect(page.getByText('V3',{exact:true})).toBeVisible();
   await click('对比');
   await expect(page.getByLabel('对比起点').locator('option:checked')).toContainText('V1');
