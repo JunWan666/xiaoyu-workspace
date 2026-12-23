@@ -9,6 +9,7 @@ import { sampleMarkdown, samplePdf, localMarkdown, exampleMarkdown, legacyRoot }
 
 const home = mkdtempSync(join(tmpdir(), 'xiaoyu-workspace-'));
 let server, mock, origin, lastCall, lastMessages;
+let batchReadGate;
 const errors = [];
 const reportCalls = [];
 const segmentCalls = [];
@@ -127,6 +128,21 @@ test.beforeAll(async () => {
     if (source.includes('链接异常')) text = text.replace(/\[\[MD_\d+\]\]/g, '');
     res.writeHead(200, {'Content-Type': 'text/event-stream'});
     const send = choice => res.write('data: ' + JSON.stringify({ choices: [choice] }) + '\n\n');
+    if(batchReadGate&&source.startsWith('批量查看第二篇')){
+      send({delta:{content:text.slice(0,5)}});
+      await batchReadGate.promise;
+      text=text.slice(5);
+    }
+    if(source.startsWith('实时速度验证')){
+      for(let i=0;i<4;i++){
+        const content=text.slice(i*4,i===3?undefined:i*4+4);
+        res.write('data: '+JSON.stringify({choices:[{delta:{content}}],timings:{predicted_n:5*(i+1)}})+'\n\n');
+        await new Promise(resolve=>setTimeout(resolve,300));
+      }
+      send({finish_reason:'stop'});
+      res.write('data: '+JSON.stringify({choices:[],usage:{completion_tokens:20}})+'\n\n');
+      return res.end('data: [DONE]\n\n');
+    }
     if(source.startsWith('创作并发验证')){
       creationRun.peak=Math.max(creationRun.peak,++creationRun.active);
       creationRun.order.push(source);
@@ -1630,7 +1646,7 @@ test('页面地址支持深链接、刷新、前进后退和子菜单定位',asy
   const path=target=>expect(page).toHaveURL(origin+target);
   const active=name=>expect(btn(name)).toHaveAttribute('aria-current','page');
   for(const [name,target] of [['文章创作','/'],['文章校对','/proofread'],['批量改写','/batch'],['文档历史','/documents'],
-    ['报告对比','/reports'],['渠道管理','/channels'],['API 文档','/api-docs'],['设置','/settings']]){
+    ['任务管理','/tasks'],['报告对比','/reports'],['渠道管理','/channels'],['API 文档','/api-docs'],['设置','/settings']]){
     await expect(btn(name)).toHaveAttribute('href',target);
   }
   await btn('文章校对').click();
@@ -1752,6 +1768,265 @@ test('登录时局域网开关可选择网卡、取消关闭并保留账号密�
   await expect(page.getByText('HOST=0.0.0.0')).toBeVisible();
   await btn('管理账号和 API Key').click();
   await expect(page).toHaveURL(origin+'/settings/security');
+});
+
+test('批量改写完成一篇即可预览、复制和查看对应版本，后续文章继续执行',async({page},info)=>{
+  const btn=name=>page.getByRole('button',{name,exact:true});
+  const left=page.getByRole('textbox',{name:'原文',exact:true});
+  const draft='我在创作页还没保存的草稿。';
+  const source='原来的句子，第一篇已经改写完成。';
+  const result=source.replace('原来的句子','修改后的句子');
+  const file=(name,text)=>({name:name+'.txt',mimeType:'text/plain',buffer:Buffer.from(text)});
+  await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.batchCopy=text;}}}));
+  await left.fill(draft);
+  await btn('批量改写').click();
+  await page.getByLabel('批量选择文件').setInputFiles([
+    file('第一篇',source),file('第二篇','批量查看第二篇，原来的句子还在生成。'),file('第三篇','第三篇文章的原来的句子，继续处理。'),
+  ]);
+  const rows=page.locator('.queue article');
+  const first=rows.first();
+  batchReadGate=Promise.withResolvers();
+  try{
+    await page.getByRole('button',{name:/开始批量/}).click();
+    await expect(page.locator('.queue-head')).toContainText('已完成 1 / 3');
+    await expect(page.locator('.queue-head')).toContainText('本篇执行 1 路');
+    await expect(btn('查看')).toBeEnabled();
+    await expect(rows.nth(1).getByRole('button',{name:'查看'})).toHaveCount(0);
+    await expect(rows.last()).toContainText('等待改写');
+    await btn('预览净稿').click();
+    await expect(first.locator('pre')).toHaveText(result);
+    await btn('复制净稿').click();
+    expect(await page.evaluate(()=>window.batchCopy)).toBe(result);
+    await expect(page).toHaveURL(origin+'/batch');
+    for(const width of [1440,360]){
+      await page.setViewportSize({width,height:900});
+      expect(await page.locator('.page-body').evaluate(el=>el.scrollWidth-el.clientWidth)).toBeLessThanOrEqual(1);
+      await page.screenshot({path:info.outputPath('early-view-'+width+'.png')});
+    }
+    await page.setViewportSize({width:1280,height:800});
+    page.once('dialog',d=>d.dismiss());
+    await btn('查看').click();
+    await expect(btn('查看')).toBeEnabled();
+    await expect(page).toHaveURL(origin+'/batch');
+    await btn('返回创作').click();
+    await expect(left).toHaveValue(draft);
+    await btn('批量改写').click();
+    await expect(first.locator('pre')).toHaveText(result);
+    page.once('dialog',d=>d.accept());
+    await btn('查看').click();
+    await expect(page).toHaveURL(origin+'/');
+    await expect(left).toHaveValue(source);
+    await btn('净稿').click();
+    await expect(page.getByRole('textbox',{name:'改写结果'})).toHaveValue(result);
+    await expect(page.locator('.batch-progress')).toHaveText('1/3');
+  }finally{
+    batchReadGate.resolve();
+    batchReadGate=undefined;
+  }
+  await expect(page.locator('.batch-progress')).toHaveCount(0);
+  await expect(page.getByRole('textbox',{name:'改写结果'})).toHaveValue(result);
+  await page.goBack();
+  await expect(page.locator('.queue-head')).toContainText('已完成 3 / 3');
+  await expect(btn('查看')).toHaveCount(3);
+  await first.getByRole('button',{name:'收起',exact:true}).click();
+  await rows.last().getByRole('button',{name:'预览净稿'}).click();
+  await expect(rows.last().locator('pre')).toContainText('第三篇文章的修改后的句子');
+});
+
+test('批量任务逐篇返回 ID，断流与刷新后恢复，关闭页面仍可查到后续结果',async({page,request,context})=>{
+  const path=origin+'/api/batch/tasks',apiPath=origin+'/api/v1/rewrite/tasks';
+  const file=(name,text)=>({name:name+'.txt',mimeType:'text/plain',buffer:Buffer.from(text)});
+  const btn=name=>page.getByRole('button',{name,exact:true});
+  await btn('批量改写').click();
+  await page.getByLabel('批量选择文件').setInputFiles([
+    file('已完成','原来的句子，第一篇文章刚刚提交。'),
+    file('还在改写','批量查看第二篇，等待模拟服务继续。\n\n第二段已经完成，可以看到片段进度。'),
+    file('还在等待','第三篇文章的原来的句子也将改写。'),
+  ]);
+  batchReadGate=Promise.withResolvers();
+  let task;
+  try{
+    const accepted=page.waitForResponse(r=>r.url()===path&&r.request().method()==='POST');
+    await page.route('**/api/batch/tasks/*/events',route=>route.abort(),{times:1});
+    await page.getByRole('button',{name:/开始批量/}).click();
+    const response=await accepted;
+    expect(response.status()).toBe(202);
+    task=await response.json();
+    expect(new Set(task.items.map(i=>i.item_task_id)).size).toBe(3);
+    expect(task.waiting).toBe(3);
+    await expect(btn('复制批次 ID 1')).toHaveAttribute('title',task.task_id);
+    await expect(page.getByRole('link',{name:'单篇查询'})).toHaveAttribute('href','/api-docs/tasks/item');
+    await expect(page.getByRole('link',{name:'实时进度'})).toHaveAttribute('href','/api-docs/tasks/events');
+    await expect(btn('复制文章任务 ID 还在等待.txt')).toHaveAttribute('title',task.items[2].item_task_id);
+    await expect(page.locator('.queue-head')).toContainText('已完成 1 / 3');
+    const getItem=async i=>(await request.get(apiPath+'/items/'+task.items[i].item_task_id)).json();
+    expect((await getItem(0)).result.text).toContain('修改后的句子');
+    expect((await getItem(1)).status).toBe('running');
+    expect((await getItem(2)).status).toBe('waiting');
+    const events=page.waitForResponse(r=>r.url()===path+'/'+task.task_id+'/events');
+    await page.reload();
+    expect((await events).headers()['content-type']).toContain('text/event-stream');
+    await expect(page.locator('.queue-head')).toContainText('已完成 1 / 3');
+    await expect(page.locator('.queue article').nth(1)).toContainText(/已处理 \d+ \/ \d+ 段/);
+    await btn('预览净稿').click();
+    await expect(page.locator('.preview-result')).toContainText('修改后的句子');
+    await page.getByLabel('批量选择文件').setInputFiles(file('追加文章','这篇文章在前一批执行时提交。'));
+    await page.getByRole('button',{name:/加入队列/}).click();
+    await expect(btn('复制批次 ID 2')).toBeVisible();
+    await expect(page.locator('.queue-head')).toContainText('已完成 2 / 4');
+    await page.close();
+  }finally{
+    batchReadGate.resolve();
+    batchReadGate=undefined;
+  }
+  await expect.poll(async()=> (await (await request.get(apiPath+'/'+task.task_id)).json()).completed).toBe(3);
+  const next=await context.newPage();
+  await next.goto(origin+'/batch');
+  await expect(next.locator('.queue-head')).toContainText('已完成 4 / 4');
+  await expect(next.locator('.queue article')).toHaveCount(4);
+  await next.getByRole('button',{name:'清空列表'}).click();
+  await next.reload();
+  await expect(next.getByLabel('批量选择文件')).toBeAttached();
+  await expect(next.locator('.queue')).toHaveCount(0);
+});
+
+test('任务管理汇总网页和 API，查看原文和结果，提前下载、取消、重试与批量清理',async({page,request},info)=>{
+  const btn=name=>page.getByRole('button',{name,exact:true});
+  const apiRoot=origin+'/api/v1/rewrite/tasks';
+  const admin=origin+'/api/admin/tasks';
+  const input='这是原来的句子，已完成后可以核对。';
+  const output=input.replace('原来的句子','修改后的句子');
+  const file={name:'管理演示-网页文章.txt',mimeType:'text/plain',buffer:Buffer.from(input)};
+  await btn('批量改写').click();
+  await page.getByLabel('批量选择文件').setInputFiles(file);
+  await page.getByRole('button',{name:/开始批量/}).click();
+  await expect(page.locator('.queue-head')).toContainText('已完成 1 / 1');
+  const webId=await btn('复制批次 ID 1').getAttribute('title');
+  const historyId=(await (await request.get(admin+'/'+webId)).json()).items[0].document_id;
+  const bad=await (await request.post(apiRoot,{data:{items:[{title:'管理演示-含失败项',text:input},{text:''}]}})).json();
+  batchReadGate=Promise.withResolvers();
+  try{
+    const live=await (await request.post(apiRoot,{data:{items:[
+      {title:'管理演示-异步改写',text:input},{title:'还在执行',text:'批量查看第二篇，暂时等待后续响应。'},{title:'待开始',text:input},
+    ]}})).json();
+    await page.getByRole('link',{name:'查看全部任务'}).click();
+    await expect(page).toHaveURL(origin+'/tasks');
+    const rows=page.locator('.task-row'),search=page.getByLabel('搜索任务');
+    const active=rows.filter({hasText:'管理演示-异步改写'});
+    await search.fill('管理演示');
+    await expect(rows).toHaveCount(3);
+    await expect(active).toContainText('执行中');
+    await expect(active).toContainText('1 / 3');
+    await expect(active.getByRole('checkbox')).toBeDisabled();
+    await expect(page.locator('.load-line')).toContainText('tok/s');
+    await expect(page.locator('.load-line')).toContainText('并发占用');
+    await btn('执行中').click();
+    await expect(rows).toHaveCount(1);
+    await btn('全部批次').click();
+    await page.getByLabel('任务来源').selectOption('web');
+    await expect(rows).toHaveCount(1);
+    await expect(rows).toContainText('管理演示-网页文章');
+    await page.getByLabel('任务来源').selectOption('');
+    await expect(rows).toHaveCount(3);
+    const layout=async name=>{
+      for(const [width,height] of [[1440,900],[1100,760],[900,740],[390,844],[320,720]]){
+        await page.setViewportSize({width,height});
+        const overflow=await page.locator('.task-manager,.task-manager .page-body,.manager-content,.task-grid,.article-row,.compare').evaluateAll(nodes=>nodes.map(el=>el.scrollWidth-el.clientWidth));
+        expect(Math.max(...overflow),name+' '+width).toBeLessThanOrEqual(1);
+        if([1440,390].includes(width))await page.screenshot({path:info.outputPath(name+'-'+width+'.png')});
+      }
+      await page.setViewportSize({width:1330,height:820});
+    };
+    await layout('manager');
+    await active.getByRole('link',{name:'详情'}).click();
+    await expect(page).toHaveURL(origin+'/tasks/'+live.task_id);
+    await page.reload();
+    await btn('查看对照').click();
+    await expect(page.locator('.compare pre').first()).toHaveText(input);
+    await expect(page.locator('.compare pre').last()).toHaveText(output);
+    await expect(page.locator('.article-row').nth(1)).toContainText('执行中');
+    await expect(page.locator('.article-row').nth(1)).toContainText('tok/s');
+    await layout('manager-detail');
+    const download=page.waitForEvent('download');
+    await btn('下载已完成净稿').click();
+    const {unzipSync,strFromU8}=await import('fflate');
+    const files=unzipSync(readFileSync(await (await download).path()));
+    expect(Object.keys(files)).toHaveLength(1);
+    expect(strFromU8(Object.values(files)[0])).toBe(output);
+    page.once('dialog',dialog=>dialog.accept());
+    await btn('取消任务').click();
+    await expect(page.locator('.detail-heading')).toContainText('已取消');
+    expect((await (await request.get(apiRoot+'/'+live.task_id)).json()).cancelled).toBe(2);
+    await btn('返回列表').click();
+    await search.fill('管理演示');
+    await expect(rows).toHaveCount(3);
+    await btn('重试失败项').click();
+    await expect.poll(async()=> (await (await request.get(apiRoot+'/'+bad.task_id)).json()).items.map(item=>item.attempts)).toEqual([1,2]);
+    await btn('刷新').click();
+    await page.getByLabel('全选本页已结束批次').check();
+    await expect(page.locator('.task-row.chosen')).toHaveCount(3);
+    page.once('dialog',dialog=>dialog.dismiss());
+    await btn('批量清理').click();
+    await expect(rows).toHaveCount(3);
+    page.once('dialog',dialog=>dialog.accept());
+    await btn('批量清理').click();
+    await expect(rows).toHaveCount(0);
+    expect((await request.get(apiRoot+'/'+bad.task_id)).status()).toBe(404);
+    expect((await request.get(admin+'/'+webId)).status()).toBe(404);
+    expect((await request.get(origin+'/api/docs/'+historyId)).status()).toBe(200);
+    await btn('批量改写').click();
+    await expect(page.locator('.queue')).toHaveCount(0);
+  }finally{
+    batchReadGate.resolve();
+    batchReadGate=undefined;
+  }
+});
+
+test('批量运行时能离开页面，进度继续更新且可回到批量页停止',async({page,request},info)=>{
+  const btn=name=>page.getByRole('button',{name,exact:true});
+  const left=page.getByRole('textbox',{name:'原文',exact:true});
+  const source='后台任务不应覆盖创作页里的原稿。';
+  await left.fill(source);
+  await btn('批量改写').click();
+  const pick=page.getByLabel('批量选择文件');
+  const file=(name,text)=>({name:name+'.txt',mimeType:'text/plain',buffer:Buffer.from(text)});
+  await pick.setInputFiles([file('后台演示甲','实时速度验证，保持列表状态。'),file('后台演示乙','实时速度验证，继续下一篇文章。')]);
+  const start=page.getByRole('button',{name:/开始批量/});
+  await start.click();
+  await expect(btn('返回创作')).toBeEnabled();
+  await btn('返回创作').click();
+  await expect(left).toHaveValue(source);
+  await expect(page.locator('.batch-progress')).toHaveText('0/2');
+  await btn('渠道管理').click();
+  await expect(page.getByRole('main',{name:'渠道管理'})).toBeVisible();
+  await btn('文档历史').click();
+  await page.getByLabel('搜索文档').fill('后台演示');
+  await expect(page.getByText(/批量改写中/).first()).toBeVisible();
+  await expect(page.locator('.doc-row input:disabled')).toHaveCount(1);
+  await page.screenshot({path:info.outputPath('background.png')});
+  await expect(page.locator('.doc-row')).toHaveCount(2);
+  await expect(page.locator('.doc-row input:disabled')).toHaveCount(0);
+  await expect(page.locator('.doc-row').filter({hasText:'2 个版本'})).toHaveCount(2);
+  await expect(page.locator('.batch-progress')).toHaveCount(0);
+  await btn('批量改写').click();
+  await expect(page.locator('.queue-head')).toContainText('已完成 2 / 2');
+  await expect(btn('下载 ZIP')).toBeEnabled();
+  await pick.setInputFiles(file('后台演示停止','这里等待取消，不能写入新版本。'));
+  await start.click();
+  await expect(page.locator('.queue article').last()).toContainText(/生成中|已处理/);
+  const working=(await (await request.get(origin+'/api/docs')).json()).find(d=>d.title==='后台演示停止');
+  await expect(page.locator('.queue-head .output-speed')).toContainText(/[\d.]+ tok\/s/);
+  expect((await request.delete(origin+'/api/docs/'+working.id)).status()).toBe(409);
+  await btn('文章创作').click();
+  await expect(left).toHaveValue(source);
+  await page.goBack();
+  await btn('停止批量').click();
+  await expect(page.locator('.queue article').last()).toContainText('已停止');
+  await expect(btn('下载 ZIP')).toBeEnabled();
+  await expect(page.locator('.batch-progress')).toHaveCount(0);
+  const docs=await (await request.get(origin+'/api/docs')).json();
+  expect(docs.filter(d=>d.title==='后台演示停止')[0].versionCount).toBe(1);
+  await expect.poll(async()=>(await request.delete(origin+'/api/docs/'+working.id)).status()).toBe(200);
 });
 
 test('主导航直接切换页面，保留工作区和批量列表，不重复标题和编辑器操作',async({page})=>{
@@ -2291,6 +2566,9 @@ test('局域网登录后可用创作、校对，退出后重新显示访问码�
   await btn('进入工作台').click();
   await expect(btn('文章创作')).toBeVisible();
   await expect(btn('渠道管理')).toHaveCount(0);
+  await expect(btn('任务管理')).toHaveCount(0);
+  await page.goto(origin+'/tasks');
+  await expect(page).toHaveURL(origin+'/');
   await page.goto(origin+'/channels/general');
   await expect(page).toHaveURL(origin+'/');
   await expect(btn('渠道管理')).toHaveCount(0);
@@ -2644,6 +2922,35 @@ test('流式修订按模型已发送片段显示，较短改写不重复旧句�
  const repeated='请在这里选择安装目录，然后点击按钮确认当前的文件路径。';
  expect(previewPrefix('请先检查，然后保存文件。保存',repeated)).toBe('请先检查，然后保存文件。');
  expect(previewPrefix('原文里本来就这样。这样','原文里本来就这样。')).toBe('原文里本来就这样。');
+});
+
+test('实时速度验证，创作、批量与渠道统计使用上游计数并保留平均速度',async({page},info)=>{
+  const btn=name=>page.getByRole('button',{name,exact:true});
+  const source='实时速度验证，打开界面查看改写进度。';
+  const left=page.getByRole('textbox',{name:'原文',exact:true});
+  await left.fill(source);
+  await left.press('Control+Enter');
+  const live=page.locator('.target .pane-heading .output-speed');
+  await expect(live).toHaveText(/^[1-9][\d.]* tok\/s$/);
+  await page.screenshot({path:info.outputPath('rate-live.png')});
+  await expect(page.locator('.revision-bar .output-speed')).toHaveText(/^平均 [\d.]+ tok\/s$/);
+  await expect(page.locator('.revision-bar .output-speed')).toHaveAttribute('title',/20 token/);
+  await expect(live).toHaveCount(0);
+  await btn('渠道管理').click();
+  await expect(page.locator('.figures .output-speed')).toContainText('tok/s');
+  await expect(page.locator('.load-info .output-speed').first()).toContainText('tok/s');
+  await btn('批量改写').click();
+  await page.getByLabel('批量选择文件').setInputFiles(['甲','乙'].map(name=>({name:name+'.md',mimeType:'text/markdown',buffer:Buffer.from(source)})));
+  await page.getByRole('button',{name:/开始批量/}).click();
+  await expect(page.locator('.queue-head .output-speed')).toHaveText(/^[1-9][\d.]* tok\/s$/);
+  await expect(page.locator('.queue-head')).toContainText('本篇执行 1 路');
+  await expect(page.locator('.queue article').last()).toContainText('等待改写');
+  await page.screenshot({path:info.outputPath('rate-batch.png')});
+  await expect(page.locator('.queue-head')).toContainText('已完成 2 / 2');
+  await expect(page.locator('.queue article .output-speed')).toHaveCount(2);
+  await expect(page.locator('.queue article .output-speed').last()).toHaveAttribute('title',/20 token/);
+  await page.setViewportSize({width:360,height:800});
+  expect(await page.locator('.page-body').evaluate(el=>el.scrollWidth-el.clientWidth)).toBeLessThanOrEqual(1);
 });
 
 test('全篇和本段流式改写中自动跟随开关始终可见并可临时暂停',async({page})=>{

@@ -13,6 +13,7 @@ const routes=[
   {path:'/',name:'editor',component:{render:()=>null}},
   {path:'/proofread',name:'proofread',component:ProofreadView,meta:{title:'文章校对'}},
   {path:'/batch',name:'batch',component:BatchView,meta:{title:'批量改写'}},
+  {path:'/tasks/:id([a-f0-9-]+)?',name:'tasks',component:()=>import('./views/TasksView.vue'),meta:{title:'任务管理'}},
   {path:'/documents/:id([a-zA-Z0-9_-]+)?',name:'docs',component:DocsView,meta:{title:'文档历史'}},
   {path:'/reports',name:'reports',component:ReportCompare,meta:{title:'报告对比'}},
   {path:'/channels/:purpose(rewrite|general)?/:form(new|edit)?/:id([a-zA-Z0-9_-]+)?',
@@ -23,7 +24,7 @@ const routes=[
 ];
 export const router=createRouter({history:createWebHistory(),routes,sensitive:true});
 export function ownerOnly(route){
-  return route.name==='channels'||route.params.section==='security';
+  return route.name==='channels'||route.name==='tasks'||route.params.section==='security';
 }
 router.beforeEach(to=>{
   if(remoteDesk.value&&ownerOnly(to))return {path:'/',replace:true};

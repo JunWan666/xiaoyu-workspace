@@ -21,7 +21,9 @@ async function request(url, method = 'GET', body, signal) {
     setupRequired.value=!!data.setupRequired;
     locked.value=true;
   }
-  if (!response.ok || (data?.error && data.ok === undefined)) throw new Error(data?.error || data?.message || '请求失败');
+  if (!response.ok || (data?.error && data.ok === undefined)) {
+    throw Object.assign(new Error(data?.error?.message || data?.error || data?.message || '请求失败'),{status:response.status});
+  }
   return data;
 }
 
@@ -80,7 +82,23 @@ export const api = {
   testDraft: (draft, signal) => request('/channels/test', 'POST', draft, signal),
   testChannel: id => request('/channels/' + id + '/test', 'POST', {}),
   docs: () => request('/docs'),
-  doc: id => request('/docs/' + id),
+  managedTasks:(filters,signal)=>request('/admin/tasks?'+new URLSearchParams(filters),'GET',undefined,signal),
+  managedTask:(id,signal)=>request('/admin/tasks/'+encodeURIComponent(id),'GET',undefined,signal),
+  managedItem:(id,index,signal)=>request('/admin/tasks/'+encodeURIComponent(id)+'/items/'+index,'GET',undefined,signal),
+  managedResults:id=>request('/admin/tasks/'+encodeURIComponent(id)+'/results'),
+  cancelTask:id=>request('/admin/tasks/'+encodeURIComponent(id)+'/cancel','POST',{}),
+  retryTask:id=>request('/admin/tasks/'+encodeURIComponent(id)+'/retry','POST',{}),
+  removeTasks:ids=>request('/admin/tasks/remove','POST',{ids}),
+  submitBatch:body=>request('/batch/tasks','POST',body),
+  batchStatus:(id,signal)=>request('/batch/tasks/'+encodeURIComponent(id),'GET',undefined,signal),
+  batchItem:id=>request('/batch/tasks/items/'+encodeURIComponent(id)),
+  cancelBatch:id=>request('/batch/tasks/'+encodeURIComponent(id)+'/cancel','POST',{}),
+  retryBatch:id=>request('/batch/tasks/'+encodeURIComponent(id)+'/retry','POST',{}),
+  async batchEvents(id,onEvent,signal){
+    const res=await request('/batch/tasks/'+encodeURIComponent(id)+'/events','GET',undefined,signal);
+    return readStream(res,onEvent);
+  },
+  doc: (id,signal) => request('/docs/' + id,'GET',undefined,signal),
   createDoc: b => request('/docs', 'POST', b),
   rename: (id, title) => request('/docs/' + id, 'PATCH', { title }),
   delDoc: id => request('/docs/' + id, 'DELETE'),
