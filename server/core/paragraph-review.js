@@ -1,6 +1,6 @@
 import { writingInstructions } from '../../shared/writing-options.js';
 import { htmlIssue } from './html.js';
-import { isRewriteChannel, segmentDefault, segmentLevels } from '../../shared/rewrite.js';
+import { isRewriteChannel, segmentDefault, segmentLevels, segmentParams, segmentChecks } from '../../shared/rewrite.js';
 import { segmentMessages } from './segment-rewrite.js';
 import { recoverUnitRanges, observeUnit, rewriteMarkdown } from './markdown.js';
 import { createEditReview } from './edit-review.js';
@@ -47,7 +47,7 @@ function selectedParagraph(source,version,paragraph,scope,last=paragraph) {
   if(!span || version.humanize.mdMode==='strip') throw Error('这一段缺少对应的原文位置。');
   return {span,original:source.text.slice(...span.source)};
 }
-export async function suggestParagraph(source,version,request,channel,signal,onPreview,meter) {
+export async function suggestParagraph(source,version,request,channel,signal,onPreview,meter,reviewSegments,repairSegments) {
   const {paragraph,lastParagraph=paragraph,scope,segmented:enabled,segmentStrength:strength,segmentFixedPrompt:fixedPrompt,segmentSafeFallback:safeFallback}=request;
   const {span} = selectedParagraph(source,version,paragraph,scope,lastParagraph);
   const h = version.humanize;
@@ -60,10 +60,24 @@ export async function suggestParagraph(source,version,request,channel,signal,onP
       strength:Number.isInteger(strength) && segmentLevels[strength-1] ? strength : h.segmented?.strength ?? segmentDefault,
       extra, fixedPrompt:fixedPrompt ?? h.segmented?.fixedPrompt !== false,
       safeFallback:safeFallback ?? h.segmented?.safeFallback === true,
+      checks:segmentChecks(request.segmentChecks,reviewSegments),
     } : null;
   const [system] = segmented ? [] : buildMessages({ ...h, extra, text:'', selection });
+  // 重写本段复用边界。开启辅助分段时只核对选中的改写片段，不再通读全文。
+  const planned=segmented && h.segmented?.assistance && h.unitRanges.slice(paragraph-1,lastParagraph);
+  if(planned && request.segmentChecks?.clarify===true && !segmented.checks.free)segmented.checks.clarify=true;
   const result = await rewriteMarkdown(source.text, {
+    reviewSegments,repairSegments,
     html:h.genre==='html',format:h.format,rules:h.rules, segmented, selection, reportRanges:ranges, signal, intensity:h.intensity, compact:h.compact, tutorial:h.template?.id === 'tutorial',
+    planSegments:planned ? bodies=>{
+      if(bodies.length!==planned.length)throw Error('无法还原 AI 辅助分段的原文位置。');
+      return {pieces:bodies.map((text,i)=>{
+        const {keep,preserve,clarifications}=planned[i];
+        if(preserve || text.length>80)throw Error('本段超过 80 个字符且没有安全切点，请手动编辑。');
+        if(keep?.some(term=>!text.includes(term)))throw Error('无法定位本段标记的原文表述，请手动编辑。');
+        return [{text,keep,clarifications}];
+      })};
+    } : undefined,
     emit(){}, progress(){}, previewFromStart:!!onPreview,
     // 复用全文的标记还原和流式校验，只把本段的增量预览送到编辑器。
     previewInterval:20,
@@ -72,10 +86,10 @@ export async function suggestParagraph(source,version,request,channel,signal,onP
       const rest=source.text.slice(tailStart??selection.end,selection.end);
       if(segment && !signal?.aborted)onPreview(segment+rest);
     } : undefined,
-      generate:(content,instruction,onDelta,stage,batch,partSignal) => chatStream(channel,segmented ? segmentMessages(content,instruction) : [
+    generate:(content,instruction,onDelta,stage,batch,partSignal) => chatStream(channel,segmented ? segmentMessages(content,instruction) : [
       {role:'system',content:system.content+'\n\n'+instruction},{role:'user',content},
     ],onDelta,partSignal ? AbortSignal.any([signal,partSignal]) : signal,{
-      meter,sampling:segmented ? segmentLevels[segmented.strength-1] : null,
+      meter,sampling:segmented ? segmentParams(segmented.strength,stage) : null,
     }),
   });
   signal?.throwIfAborted();
@@ -102,7 +116,9 @@ export async function suggestParagraph(source,version,request,channel,signal,onP
       return result.full.slice(first.output[0],last.output[1]);
     });
   }
-  return {text,parts,reason:fallback?.reason || '', round:'重新生成', model:channel.routeName};
+  const repaired=result.unitRanges.flatMap((u,i)=>u.repaired?[paragraph+i]:[]);
+  return {text,parts,reason:fallback?.reason || '', round:'重新生成', model:channel.routeName,
+    ...(repaired.length?{repaired}:{})};
 }
 
 // 提交时只读服务端保存的范围。前端不能传入全文或修改别的段落。
@@ -131,6 +147,8 @@ export function decideParagraph(source, version, request) {
     if(typeof replacement!=='string'||!replacement.trim())throw Error('请填写要保存的段落。');
     if(/\[\[MD_+\d+\]\]/.test(replacement))throw Error('请先手动修复未还原的 Markdown 标记。');
     if(h.genre==='html'&&replacement!==original&&htmlIssue(original,replacement,unit.htmlKind))throw Error('只可修改 HTML 正文，请保留原有实体。');
+    if(action==='edit' && Array.isArray(request.repaired) && request.repaired.includes(n))unit.repaired=true;
+    else delete unit.repaired;
     if(action!=='keep')replacement=replacement.replace(/\r\n?|\n/g,newline);
     text+=version.text.slice(cursor,start);
     unit.output=[text.length,text.length+replacement.length];

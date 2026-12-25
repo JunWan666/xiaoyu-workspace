@@ -1,7 +1,10 @@
 import { maskMarkdown } from './format-plan.js';
 import {formatRules} from '../../shared/format-options.js';
 import { htmlPlan, htmlIssue } from './html.js';
-import { rewriteSegment, splitRewriteText } from './segment-rewrite.js';
+import { rewriteSegment, splitRewriteText, repairIssue } from './segment-rewrite.js';
+import {editFraction} from './edit-review.js';
+import {clarifyInput} from './segment-advisor.js';
+import {meaningIssue,termExpansion} from './meaning-checks.js';
 import {previewPrefix as cleanPreview} from './preview-output.js';
 import { compactLine, levels, defaultLevel, tutorialRebuild } from '../../shared/rewrite.js';
 import { outlinePrompt, outlineWriting, outlineInput, parseOutline } from './outline.js';
@@ -271,9 +274,9 @@ function sameParts(a, b, pattern) {
 
 // 排版可以变，数值和紧随它的常见技术单位不能变。保留数字的原始次序。
 function quantities(text) {
-  const measures = /\d+(?:[.:]\d+)*(?:[ \t]*(?:[%％]|毫秒|秒钟?|分钟|小时|天|条|次|位|个|帧|(?:[KMGT](?:i?B)?|ms|min|s|fps|[kMG]?Hz|Mbps)(?![a-zA-Z])))?/g;
-  return Array.from(text.matchAll(measures), ([value]) =>
-    value.replace(/[ \t]/g, '').replace('％', '%').replace(/秒钟$/, '秒').replace(/(\d)s$/, '$1秒'));
+  const measures = /\d+(?:[.:]\d+)*(?:[ \t]*\+(?![ \t]*\d))?(?:[ \t]*(?:[%％]|毫秒|秒钟?|分钟|小时|天|条|次|位|个|帧|(?:tok(?:en)?s?\/s|[KMGT](?:i?B)?|ms|min|s|fps|[kMG]?Hz|Mbps)(?![a-zA-Z])))?/g;
+  return Array.from(text.replace(/＋/g,'+').replace(/(\d)：(?=\d)/g,'$1:').matchAll(measures), ([value]) =>
+    value.replace(/[ \t]/g, '').replace('％', '%').replace(/秒钟$/, '秒').replace(/(\d)s$/, '$1秒').replace(/tok(?:en)?s?\/s$/,'tok/s'));
 }
 
 // 仅校验有明确文字线索的动作与否定。允许“重新启动”等常见同义说法。
@@ -292,7 +295,7 @@ function exclusions(text) {
 }
 
 // 首轮和补改必须经过同一套校验。补改失败时保留已通过校验的首轮结果。
-function lineIssue(item, line, pattern, aligned) {
+function lineIssue(item, line, pattern, aligned, checks={}) {
   if(item.html && htmlIssue(item.body,line,item.htmlKind))return htmlIssue(item.body,line,item.htmlKind);
   const reply = replyInsteadOfEdit(item.body, line);
   // 屏蔽占位符中的数字，独立检查版本号、端口等正文数值。
@@ -305,12 +308,16 @@ function lineIssue(item, line, pattern, aligned) {
   const injected = content.split(/\r?\n/).some(part => /^(?:>|[-+*]\s|\d+[.)]\s|~{3,}|#{1,6}\s|<\/?(?:audio|source|video|iframe|img)\b)/i.test(part.trimStart()));
   if (reply) return '模型返回了额外说明';
   if (!aligned) return '模型改变了分段';
-  if (numberChanged) return '技术数值或单位发生变化';
+  if (checks.numbers!==false && !checks.free && numberChanged) return '技术数值或单位发生变化';
+  if(checks.semantic && !checks.free){
+    const conflict=meaningIssue(original,content,item.keep);
+    if(conflict)return conflict;
+  }
   const guideCount = s => s.match(/([一二三四五六七八九十]+)步(?:图形|安装|配置)?引导/)?.[1];
-  if (guideCount(original) && guideCount(content) && guideCount(original) !== guideCount(content)) return '引导步数发生变化';
-  if (actionChanged) return '保存或重启步骤发生变化';
-  if (exclusionChanged) return '技术片段的否定条件发生变化';
-  if (inlineError) return inlineError;
+  if (!checks.free && checks.numbers!==false && guideCount(original) && guideCount(content) && guideCount(original) !== guideCount(content)) return '引导步数发生变化';
+  if (!checks.free && actionChanged) return '保存或重启步骤发生变化';
+  if (!checks.free && exclusionChanged) return '技术片段的否定条件发生变化';
+  if (!checks.free && inlineError) return inlineError;
   if (!sameParts(item.body, line, pattern)) return '格式或引用发生变化，受保护的内容缺失、重复或顺序改变';
   if (item.explicit && (injected && !/^(?:>|[-+*]\s|\d+[.)]\s|~{3,}|#{1,6}\s|<)/.test(original.trimStart()) || content.includes('[[MD_')))return '改写新增了结构标记';
   if (!item.plainMode && !item.explicit && (injected || content.includes('[[MD_') || content.match(protectedParts))) return '格式或引用发生变化，新增了结构标记或链接';
@@ -320,17 +327,34 @@ function lineIssue(item, line, pattern, aligned) {
 }
 
 // 只发布已经校验的段落。段数不一致时缩小当前批次，不重做已完成的部分。
-export async function rewriteMarkdown(text, { generate, emit, progress, onUnits, preview, previewInterval=65, previewFromStart=false, signal, selection = null, reportRanges = null, compact = false, intensity = defaultLevel, observe, tutorial = false, retryLight = false, outlineFirst = false, concurrency = 1, segmented = null, html = false, format='auto', rules={} }) {
+export async function rewriteMarkdown(text, { generate, emit, progress, onUnits, preview, previewInterval=65, previewFromStart=false, signal, selection = null, reportRanges = null, compact = false, intensity = defaultLevel, observe, tutorial = false, retryLight = false, outlineFirst = false, concurrency = 1, segmented = null, planSegments, reviewSegments, repairSegments, html = false, format='auto', rules={} }) {
   const { batches:groups, tail, restore, pattern } = planMarkdown(text, selection, reportRanges, html, format, rules);
   const localStats = segmented ? {limited:[],skipped:0,labels:0} : undefined;
-  const localItems = segmented ? groups.flat().flatMap(item => {
-    const pieces = splitRewriteText(item.body);
+  const items = segmented ? groups.flat() : [];
+  // 只提交本次可改写的正文。before、tail、相邻文字和被遮盖的内容留在本地。
+  const advice=items.length && planSegments ? await planSegments(items.map(item=>item.body)) : null;
+  signal?.throwIfAborted();
+  const reviewFirst=!!(advice && reviewSegments && repairSegments && segmented.checks?.clarify &&
+    segmented.checks.semantic && !segmented.checks.free);
+  if(advice?.summary)localStats.assistance=advice.summary;
+  const localItems = segmented ? items.flatMap((item,i) => {
+    const pieces = advice ? advice.pieces[i] : splitRewriteText(item.body).map(text=>({text}));
     let first = true;
-    return pieces.map(piece => {
+    return pieces.map(({text:piece,keep,preserve,clarifications}) => {
       const leading = piece.match(/^\s+/u)?.[0] || '';
       const body = piece.slice(leading.length);
       const result = { ...item, before: (first ? item.before : '') + leading, body,
-        segmentShort: body.length < 8 };
+        segmentShort: body.length < 8, keep, preserve };
+      if(segmented.checks?.clarify && !preserve){
+        const expanded=clarifyInput(body,clarifications);
+        if(expanded){
+          if(reviewFirst)result.planned=expanded;
+          else{
+            result.input=expanded.input;
+            result.clarifications=expanded.edits;
+          }
+        }
+      }
       first = false;
       return result;
     });
@@ -340,6 +364,7 @@ export async function rewriteMarkdown(text, { generate, emit, progress, onUnits,
   if (!batches.length) throw new Error(selection ? '选区中没有可改写的正文，请选中完整的正文句子。' : '只找到标题、图片或代码等固定内容，没有可改写的正文。');
   let full = '', processed = 0, sourceEnd = 0;
   const retained = [], fallbackDetails = [], unitRanges = [];
+  const drafts=segmented && reviewSegments && !segmented.checks?.free && segmented.checks?.semantic!==false ? [] : null;
   const outline = !segmented && outlineFirst && intensity >= 4 ? { batches:[], planned:0, direct:0 } : null;
   const criteria = tutorial && intensity === 5 ? tutorialRebuild : null;
   const focus = !segmented && tutorial && intensity >= 4
@@ -404,7 +429,7 @@ export async function rewriteMarkdown(text, { generate, emit, progress, onUnits,
   function candidate(item, line, reason, round) {
     if (!line || replyInsteadOfEdit(item.body, line)) return null;
     const keys = new Set(item.body.match(pattern) || []);
-    const content = compact ? compactLine(line) : line;
+    const content = formatted(item,line);
     const text = content.replace(pattern, key => keys.has(key) ? restore(key) : key);
     if (text === restore(item.body)) return null;
     return { text, reason, round };
@@ -524,21 +549,206 @@ export async function rewriteMarkdown(text, { generate, emit, progress, onUnits,
     return rows;
   }
 
+  function formatted(item,line){
+    return compact && !item.preserve && !segmented?.checks?.free ? compactLine(line) : line;
+  }
+  const chosen=row=>row.reason || row.label ? row.item.body : formatted(row.item,row.line);
+  // 语义核对前仅显示草稿。最终的片段坐标、改动统计、复核列表都按定稿计算一次。
+  function stageDraft(row){
+    drafts.push(row);
+    const {item}=row;
+    const part=item.before+restore(chosen(row));
+    sourceEnd+=item.before.length+restore(item.body).length;
+    processed++;
+    if(previewFromStart)full+=part;
+    else preview?.({partial:part,sourceEnd,append:true});
+  }
+  // 每段最多保守补改一轮。没有可靠的新释义时从原文再写，仍须通过本地检查和语义核对。
+  function reviewContext(item){
+    const keep=item.keep?.filter(t=>item.body.includes(t));
+    const hint=termExpansion(item.body);
+    return {
+      ...(keep?.length?{keep}:{}),
+      ...(hint?{gloss:hint}:{}),
+    };
+  }
+  async function retryAmbiguous(todo,stats){
+    const retry=stats.retry={attempted:todo.length,checked:0,accepted:0,failed:0,changes:[]};
+    let next=0,done=0;
+    const update=()=>progress({stage:'clarify-retry',processed,total,count:todo.length,done});
+    async function worker(){
+      while(next<todo.length){
+        signal?.throwIfAborted();
+        const entry=todo[next++];
+        const {i,input,edits}=entry, first=drafts[i];
+        const item={...first.item,input,clarifications:edits};
+        try{
+          const row=await rewriteSegment(item,{
+            ...segmented,signal,clarifyRetry:true,
+            validate:line=>lineIssue(item,line,pattern,true,segmented.checks),
+            generate:(...args)=>request(jobs[i],...args),
+          });
+          signal?.throwIfAborted();
+          first.retryRaw=row.raw;
+          if(row.reason){
+            first.retryReason=row.reason;
+            first.retry=candidate(item,row.raw,row.reason,'保守补改');
+          }else if(!row.limited && editFraction(chosen(row),item.body)>0 && chosen(row)!==formatted(item,first.line))entry.row=row;
+          else first.retryReason=row.limited?'补改超过允许幅度':'补改未产生新的有效表达';
+        }catch(e){
+          signal?.throwIfAborted();
+          first.retryReason='改写渠道补改请求失败';
+          retry.failed++;
+        }
+        done++;
+        update();
+      }
+    }
+    update();
+    await Promise.all(Array.from({length:Math.min(slots,todo.length)},worker));
+    const ready=todo.filter(entry=>entry.row);
+    retry.checked=ready.length;
+    retry.changes=todo.flatMap(({i,edits})=>edits.map(edit=>({paragraph:i+1,...edit})));
+    if(!ready.length)return;
+    progress({stage:'clarify-review',processed,total,count:ready.length});
+    const pairs=ready.map(({i,row})=>({id:i+1,original:row.item.body,revised:chosen(row),tried:row.item.clarifications,...reviewContext(row.item)}));
+    let issues;
+    try{
+      issues=await reviewSegments(pairs,false);
+      signal?.throwIfAborted();
+    }catch(e){
+      signal?.throwIfAborted();
+      retry.error=e.message;
+    }
+    for(const {i,row} of ready){
+      const issue=issues ? issues.get(i+1) : '补改语义核对未完成';
+      if(issue?.unverified)retry.unverified=(retry.unverified||0)+1;
+      if(issue){
+        drafts[i].retryReason=issue.reason||issue;
+        drafts[i].retry=candidate(row.item,row.raw,drafts[i].retryReason,'保守补改');
+      }
+      else{
+        drafts[i]=row;
+        retry.accepted++;
+      }
+    }
+  }
+  // 兜底严格按片段回填。序号、前后缀和受保护内容仍由本地管理，样例只选同一任务已通过的正文。
+  async function repairRejected(stats){
+    const failed=[],voice=[];
+    for(const [i,row] of drafts.entries()){
+      const original=row.item.body;
+      if(row.reason){
+        failed.push({id:i+1,original,first:row.raw||'',problem:row.reason,...reviewContext(row.item),
+          retry:row.retryRaw||'',retryProblem:row.retryReason||''});
+      }else if(voice.length<3 && !row.skip && !row.label && !row.limited && chosen(row)!==original){
+        voice.push(chosen(row));
+      }
+    }
+    if(!failed.length)return;
+    const summary=stats.repair={attempted:failed.length,accepted:[],requests:0,errors:[],examples:voice.length};
+    const batchSize=16;
+    for(let at=0;at<failed.length;at+=batchSize){
+      signal?.throwIfAborted();
+      const batch=failed.slice(at,at+batchSize);
+      progress({stage:'segment-repair',processed,total,done:at,count:failed.length});
+      let results;
+      try{
+        summary.requests++;
+        results=await repairSegments(batch,voice);
+      }catch(e){
+        signal?.throwIfAborted();
+        summary.errors.push(e.message);
+        for(const {id} of batch)drafts[id-1].repairError='通用渠道兜底请求失败';
+        continue;
+      }
+      signal?.throwIfAborted();
+      for(const {id,original,first,retry} of batch){
+        const row=drafts[id-1],item=row.item;
+        const line=formatted(item,results.get(id)||'');
+        const issue=repairIssue(original,line,segmented) || lineIssue(item,line,pattern,true,segmented.checks) ||
+          ([original,first,retry,...voice].some(prev=>prev && editFraction(prev,line)===0) ? '兜底稿重复原文、候选或样例' : '');
+        if(issue){
+          row.repairError=issue;
+          continue;
+        }
+        drafts[id-1]={item,line,raw:line,repaired:true};
+        summary.accepted.push(id);
+      }
+    }
+  }
+  async function finishDrafts(){
+    const pairs=[];
+    const clarify=reviewFirst || !!(segmented.checks?.clarify && advice?.summary);
+    const todo=new Map();
+    function queue(i,expanded){
+      const {body}=drafts[i].item;
+      const hint=termExpansion(body);
+      const local=hint && clarifyInput(body,[hint]);
+      todo.set(i,{i,...(local||expanded||{input:undefined,edits:[]})});
+    }
+    for(const [i,row] of drafts.entries()){
+      const original=row.item.body, revised=chosen(row);
+      if(reviewFirst && row.reason){
+        queue(i,row.item.planned);
+        // 初稿数字或格式错误时也可请通用渠道澄清歧义。即使模型说通过，本地退回仍生效。
+        if(row.raw && row.raw!==original)pairs.push({id:i+1,original,revised:row.raw,problem:row.reason,...reviewContext(row.item)});
+      }
+      if(!row.reason && !row.skip && original!==revised)pairs.push({id:i+1,original,revised,...reviewContext(row.item),
+        ...(row.item.clarifications ? {tried:row.item.clarifications} : {})});
+    }
+    const stats={checked:pairs.length,changed:0};
+    if(pairs.length){
+      progress({stage:'segment-review',processed,total,count:pairs.length});
+      try{
+        const changed=await reviewSegments(pairs,clarify);
+        signal?.throwIfAborted();
+        for(const [id,issue] of changed){
+          const row=drafts[id-1];
+          if(issue.unverified){
+            row.reason ||= issue.reason;
+            stats.unverified=(stats.unverified||0)+1;
+            continue;
+          }
+          row.reason ||= '语义变化 · '+(typeof issue==='string'?issue:issue.reason);
+          if(!clarify || row.recovered)continue;
+          const expanded=typeof issue==='string'?null:clarifyInput(row.item.body,[issue]);
+          queue(id-1,expanded && expanded.input!==row.item.input ? expanded : row.item.planned);
+        }
+        stats.changed=changed.size-(stats.unverified||0);
+      }catch(e){
+        signal?.throwIfAborted();
+        stats.error=e.message;
+        for(const {id} of pairs)drafts[id-1].reason ||= '语义核对未完成';
+      }
+    }
+    if(todo.size)await retryAmbiguous([...todo.values()].sort((a,b)=>a.i-b.i),stats);
+    signal?.throwIfAborted();
+    if(reviewFirst)await repairRejected(stats);
+    signal?.throwIfAborted();
+    if(localStats.assistance)localStats.assistance.review=stats;
+    full='';processed=0;sourceEnd=0;
+    publish(drafts);
+  }
   function publish(rows) {
     const beforeBatch = full.length;
-    for (const {item,line,reason,check,retry,raw,label} of rows) {
+    for (const row of rows) {
+      const {item,reason,check,retry,raw} = row;
       processed++;
       const original = restore(item.body);
       if (reason) {
         retained.push(processed);
         const first = candidate(item, raw, reason, '首轮');
         const candidates = [first, retry].filter((c,i) => c && (!i || c.text !== first?.text));
-        fallbackDetails.push({ paragraph: processed, reason, excerpt: original.slice(0, 32), candidates });
+        fallbackDetails.push({ paragraph: processed, reason:row.repairError ? reason+' · '+row.repairError : reason, excerpt: original.slice(0, 32), candidates });
       }
-      const revised = reason || label ? item.body : compact ? compactLine(line) : line;
+      const revised = chosen(row);
       const result = restore(revised);
       const start = full.length + item.before.length, src = sourceEnd + item.before.length;
-      unitRanges.push({ source:[src,src+original.length], output:[start,start+result.length], ...(item.htmlKind?{htmlKind:item.htmlKind}:{}) });
+      unitRanges.push({ source:[src,src+original.length], output:[start,start+result.length], ...(item.htmlKind?{htmlKind:item.htmlKind}:{}),
+        ...(row.repaired ? {repaired:true} : {}),
+        ...(item.clarifications ? {clarifications:item.clarifications} : {}),
+        ...(item.keep?.length ? {keep:item.keep} : {}), ...(item.preserve ? {preserve:true} : {}) });
       if (check?.minor) {
         focus.minor.push({ paragraph: processed, range: [start, start + result.length],
           change: check.change, retained: check.retained });
@@ -554,13 +764,13 @@ export async function rewriteMarkdown(text, { generate, emit, progress, onUnits,
     const [item] = job.batch;
     phase(job,'direct');
     const row = await rewriteSegment(item,{
-      ...segmented, signal, previewInterval,
+      ...segmented, signal, previewInterval, reviewFirst,
       phase:()=>phase(job,'retry',1),
-      validate:line=>lineIssue(item,line,pattern,true),
+      validate:line=>lineIssue(item,line,pattern,true,segmented.checks),
       generate:(...args)=>request(job,...args),
       preview:line=>{
         if (!preview || stopped || replyInsteadOfEdit(item.body,line)) return;
-        const value=restore(compact ? compactLine(line) : line);
+        const value=restore(formatted(item,line));
         if (value.includes('[[MD_')) return;
         const start=job.offset+item.before.length, length=restore(item.body).length;
         job.preview={partial:item.before+value,
@@ -568,7 +778,11 @@ export async function rewriteMarkdown(text, { generate, emit, progress, onUnits,
         if(job.index===head)showPreview(job.preview);
       },
     });
-    if (row.limited) localStats.limited.push(job.start);
+    if(reviewFirst && !row.reason && !row.label && !row.skip){
+      if(row.limited)row.reason='初稿超过所选改动幅度';
+      else if(editFraction(item.body,chosen(row))===0)row.reason='初稿未改动正文';
+    }
+    if (row.limited && !reviewFirst) localStats.limited.push(job.start);
     if (row.skip) localStats.skipped++;
     if (row.label) localStats.labels++;
     return [row];
@@ -585,7 +799,8 @@ export async function rewriteMarkdown(text, { generate, emit, progress, onUnits,
       if (stopped || job.index !== head) continue;
       while (jobs[head]?.rows) {
         const ready = jobs[head++];
-        publish(ready.rows);
+        if(drafts)stageDraft(ready.rows[0]);
+        else publish(ready.rows);
         ready.rows = ready.preview = null;
       }
       const next = jobs[head];
@@ -596,8 +811,9 @@ export async function rewriteMarkdown(text, { generate, emit, progress, onUnits,
   const slots = Math.min(jobs.length,Number.isInteger(concurrency) ? Math.max(1,segmented ? concurrency : Math.min(concurrency,4)) : 1);
   try {
     await Promise.all(Array.from({length:slots},worker));
+    signal?.throwIfAborted();
+    if(drafts)await finishDrafts();
   } finally { stopped = true; }
-  signal?.throwIfAborted();
   if (!segmented && retained.length === total && !fallbackDetails.some(d => d.candidates.length)) {
     throw new Error('模型未按要求返回正文，原文已保留，未生成新版本。');
   }

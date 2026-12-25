@@ -169,6 +169,23 @@ async function restoreUnit(){
 function clearResult(){w.clearOutput();clean.value=false;}
 watch(fontSize,()=>nextTick(()=>{syncSourceMarker();track();}));
 const fallbackDetails = computed(() => w.result?.humanize?.fallbackDetails || []);
+const assistance = computed(() => w.running ? w.info?.assistance : w.result?.humanize?.segmented?.assistance);
+const clarificationRetry = computed(()=>assistance.value?.review?.retry);
+const repairs = computed(()=>assistance.value?.review?.repair);
+const repairedParagraphs=computed(()=>w.result?.humanize?.unitRanges?.flatMap((unit,i)=>unit.repaired?[i+1]:[])||[]);
+const reviewIncomplete=computed(()=>{
+  const review=assistance.value?.review;
+  return review?.error || review?.unverified || review?.retry?.error || review?.retry?.unverified || review?.retry?.failed || review?.repair?.errors?.length;
+});
+const resultSummary=computed(()=>{
+  const result=w.result,source=w.source?.text;
+  if(!result || !source)return '改写记录';
+  if(result.text===source)return '本版与原文相同';
+  const h=result.humanize,units=h?.unitRanges;
+  if(!units?.length || h.mdMode==='strip')return '改写已完成';
+  const changed=units.filter(u=>source.slice(...u.source)!==result.text.slice(...u.output)).length;
+  return '已改写 '+changed+' 段'+(changed<units.length?' · 保留 '+(units.length-changed)+' 段原文':'');
+});
 watch(() => [w.running, w.source?.id, w.result?.id], ([running, id, result], prev) => {
   if(running && !prev?.[0] || !running && !prev?.[0] && (id!==prev?.[1] || result && !prev?.[2])) {
     clean.value=!!(running || result) && !w.markChanges;
@@ -194,6 +211,11 @@ const progressText = computed(() => {
   const p = w.progress;
   const time = ' · ' + elapsedSeconds.value + ' 秒';
   if (!p) return '改写中' + time;
+  if (p.stage==='segment-plan') return (w.segmentChecks.free?'AI 正在分段':w.segmentChecks.clarify?'AI 正在分段并识别歧义':'AI 正在分段并标记关键表述') + time;
+  if (p.stage==='clarify-retry') return '消歧补改 '+p.done+'/'+p.count+' 段'+time;
+  if (p.stage==='segment-repair') return '通用模型正在兜底改写 '+(p.count-p.done)+' 段'+time;
+  if (p.stage==='clarify-review') return 'AI 正在复核 '+p.count+' 段补改稿'+time;
+  if (p.stage==='segment-review') return 'AI 正在核对 '+p.count+' 段改写的原意' + time;
   if (p.processed === p.total) return '正在保存' + time;
   if (w.segmented) return (p.retry ? '复核' : '改写') + '第 ' + p.batch + '/' + p.total + ' 段' + time;
   const phase = p.retry ? '补改 ' + p.retry + ' 段' : ({plan:'提炼事实',write:'成文',direct:'改写'}[p.stage] || '改写');
@@ -555,7 +577,7 @@ function choose(value) {
           <small class="queue-count" v-if="tracking&&w.speed?.waiting">排队 {{w.speed.waiting}}</small>
           <OutputSpeed v-if="!tracking&&!w.dirty&&!w.result?.humanize?.revisedFrom&&w.result?.humanize?.timing?.speed" average :speed="w.result.humanize.timing.speed"/>
           <div v-if="w.paragraphRun" class="unit-progress inline">
-            <small class="processing" role="status"><LoaderCircle class="spinner"/>{{w.paragraphRun.saving?'保存中':'正在重写'+w.paragraphRun.label}}</small>
+            <small class="processing" role="status"><LoaderCircle class="spinner"/>{{w.paragraphRun.saving?'保存中':w.paragraphRun.reviewing==='repair'?'通用模型正在兜底改写':w.paragraphRun.reviewing?'AI 正在核对原意':'正在重写'+w.paragraphRun.label}}</small>
             <button class="stop" :disabled="w.paragraphRun.saving" @click="w.stop"><Square/>停止重写</button>
           </div>
           <small v-else-if="w.running" class="processing"><LoaderCircle class="spinner" />{{ progressText }}</small>
@@ -564,11 +586,52 @@ function choose(value) {
           <small v-else-if="!w.dirty" class="saved"><CheckCircle2 />已保存</small>
         </div>
         <div v-if="w.running" class="rewrite-progress" role="progressbar" aria-label="改写进度" :aria-valuenow="percent" aria-valuemin="0" aria-valuemax="100"><div :style="{width:percent+'%'}"></div></div>
-        <div v-if="editNotice" class="message edit-notice" role="status">
+        <div v-if="w.result?.humanize?.segmented?.checks?.free" class="message">自由改写 · 未检查数值和语义，请对照原文确认事实。</div>
+        <div v-else-if="w.result?.humanize?.segmented?.checks?.numbers===false" class="message">本版未检查技术数值和单位。</div>
+        <details v-if="assistance && !w.dirty" class="advice" :key="w.result?.id">
+          <summary>
+            <template v-if="w.running">AI 辅助分段 · {{assistance.model}}</template>
+            <template v-else>{{resultSummary}}</template>
+            <template v-if="!w.running && repairedParagraphs.length"> · 其中 {{repairedParagraphs.length}} 段由通用模型兜底</template>
+            <span v-if="reviewIncomplete"> · 部分核对未完成</span>
+            <small>详情</small>
+          </summary>
+          <p v-if="repairs || repairedParagraphs.length">兜底稿已做本地检查，未另做语义核对。<template v-if="repairs">本次兜底请求 {{repairs.requests}} 次，参考 {{repairs.examples}} 段合格改写。</template><template v-if="repairedParagraphs.length">点段号可对照原文。</template></p>
+          <div v-if="repairedParagraphs.length" class="repair-links">
+            <button v-for="paragraph in repairedParagraphs" :key="paragraph" :disabled="w.busy" @click="jumpToIssue({paragraph})">第 {{paragraph}} 段</button>
+          </div>
+          <p v-for="(error,i) in repairs?.errors" :key="'repair-'+i">兜底请求失败 · {{error}}</p>
+          <div v-if="fallbackDetails.length" class="retained-list">
+            <b>以下片段已自动保留原文，无需确认。</b>
+            <div v-for="item in fallbackDetails" :key="item.paragraph" class="issue">
+              <p>第 {{ item.paragraph }} 段「{{ item.excerpt }}」· {{ item.reason }}</p>
+              <div v-if="spanOf(item)" class="inline">
+                <button :disabled="w.busy" @click="jumpToIssue(item)" :aria-label="'定位第 ' + item.paragraph + ' 段'">定位</button>
+                <button class="resolve" :disabled="w.busy" @click="reviewIssue(item)" :aria-label="'处理第 ' + item.paragraph + ' 段'">查看候选</button>
+              </div>
+              <small v-else>旧版缺少准确位置</small>
+            </div>
+          </div>
+          <p v-if="editNotice">{{editNotice}} <button @click="showScan(true)" :disabled="w.busy">查看改动</button></p>
+          <p v-if="assistance.review?.error">{{assistance.review.error}}</p>
+          <p v-if="assistance.review?.checked && !assistance.review.error">首轮送核 {{assistance.review.checked}} 段，{{assistance.review.changed}} 段含义变化。<span v-if="assistance.review.unverified">{{assistance.review.unverified}} 段未收到明确判断。</span></p>
+          <p v-if="clarificationRetry">补改 {{clarificationRetry.attempted}} 段，采用 {{clarificationRetry.accepted}} 段。<span v-if="clarificationRetry.error">{{clarificationRetry.error}}</span><span v-if="clarificationRetry.unverified">{{clarificationRetry.unverified}} 段未收到复核判断。</span><span v-if="clarificationRetry.failed">{{clarificationRetry.failed}} 段生成失败。</span></p>
+          <p v-if="assistance.clarifications?.length || clarificationRetry?.changes?.length">以下是分段时建议的释义及实际补改记录，核对依据始终是原文。</p>
+          <div v-for="(change,i) in assistance.clarifications" :key="'first-'+i">建议第 {{change.paragraph}} 段 · {{change.from}} → <b>{{change.to}}</b></div>
+          <div v-for="change in clarificationRetry?.changes" :key="'retry-'+change.paragraph">补改第 {{change.paragraph}} 段 · {{change.from}} → <b>{{change.to}}</b></div>
+          <p v-if="assistance.skippedClarifications">另有 {{assistance.skippedClarifications}} 条释义未通过原文定位、格式或长度检查。</p>
+          <p v-if="assistance.semantic">{{assistance.model}} · {{assistance.terms.length?'以下标记用于提示原意，允许换说法。':''}}{{w.result?.humanize?.revisedFrom?'这里显示首次改写的核对记录。':''}}</p>
+          <p v-else-if="assistance.semantic===false">{{assistance.model}} · 只在改写前请求分段，未发送改写稿核对。</p>
+          <p v-else>{{assistance.model}} · 该历史版本按原文逐字检查标记。重新改写可以按原意核对。</p>
+          <p v-if="assistance.oversize">超过 80 个字符且没有安全切点的片段已原样保留。</p>
+          <p v-if="assistance.ignored">未采用无法在原文定位或超出长度的标记。</p>
+          <mark v-for="term in assistance.terms" :key="term">{{term}}</mark>
+        </details>
+        <div v-if="editNotice && !assistance" class="message edit-notice" role="status">
           <span>{{ editNotice }}</span>
           <button :disabled="w.busy" @click="showScan(true)">查看改动</button>
         </div>
-        <div v-if="fallbackDetails.length" class="message pending-issues">
+        <div v-if="fallbackDetails.length && !assistance" class="message pending-issues">
           <details :open="fallbackDetails.length === 1">
             <summary>已保留 {{ fallbackDetails.length }} 段原文，查看原因</summary>
             <div v-for="item in fallbackDetails" :key="item.paragraph" class="issue">
@@ -581,7 +644,7 @@ function choose(value) {
             </div>
           </details>
         </div>
-        <div v-else-if="retained.length" class="message">第 {{ retained.join('、') }} 段的格式未通过校验，已保留原文。</div>
+        <div v-else-if="!assistance && retained.length" class="message">第 {{ retained.join('、') }} 段的格式未通过校验，已保留原文。</div>
         <div v-if="w.dirty && w.result" class="message">原文已修改，右侧仍是上一次的结果。</div>
         <div v-if="w.error" role="alert" class="message error"><CircleAlert />{{ w.error }}<button v-if="w.inactive&&!w.remoteDesk" @click="router.push('/channels')">打开渠道管理</button><button class="icon" aria-label="关闭提示" @click="w.error = ''"><X /></button></div>
         <div class="editor result-editor" :aria-busy="!!w.paragraphRun">
@@ -623,6 +686,8 @@ function choose(value) {
       <span v-if="w.paragraphRun"><ScanLine/>正在重写{{ w.paragraphRun.label }} · 有改动时自动另存版本</span>
       <span v-else-if="w.running"><ScanLine/>{{percent}}% · 已输出 {{count(w.output)}} 字{{elapsedSeconds ? ' · '+Math.round(w.output.replace(/\s/g,'').length / elapsedSeconds)+' 字/秒' : ''}}{{w.speed?' · 本篇执行 '+w.speed.active+' 路':''}}{{following?'':' · 跟随已暂停'}}</span>
       <span v-else-if="selection && !w.running"><ScanText />{{ scoped ? (noTargets ? '选区内没有黄红片段' : '只改选区内的黄红部分') : w.strip ? "请切换到保留原格式后再改选区" : "仅改选中的 " + (selection.end - selection.start) + " 个字符，选区外原样保留" }} <button class="clear-selection" @click="clearEditorSelection">取消选区</button></span>
+      <span v-else-if="w.segmented && w.segmentChecks.free && !noTargets"><CircleAlert/>自由改写 · {{ w.segmentAssist?'AI 分段 · ':'' }}{{ scoped?'仅改黄红片段':'未检查数值和语义' }}</span>
+      <span v-else-if="w.segmented && w.segmentAssist && !noTargets"><ShieldCheck/>AI 辅助分段 · {{ w.advisor?.model || '请重新选择通用渠道' }} · {{ scoped ? '黄红片段' : w.strip ? '仅发送纯文本' : '全文可改写正文' }}</span>
       <span v-else-if="outlining && !noTargets"><ShieldCheck />先提炼事实再改写 · {{ scoped ? '仅改黄红片段 · ' : '' }}每批增加一次模型请求</span>
       <span v-else-if="scoped"><ShieldCheck />{{ noTargets ? '全篇为人工特征，无需改写。取消“仅改黄红”可按普通模式改写。' : '按原文 PDF 改写 · 保留绿色片段及原格式' }}</span>
       <span v-else-if="detected==='html'"><ShieldCheck/>HTML 正文 · 按已选规则保留格式</span>

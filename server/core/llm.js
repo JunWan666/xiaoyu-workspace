@@ -1,6 +1,7 @@
 import {router} from './router.js';
 import {streamCounter} from './throughput.js';
 import { isDeepSeek } from '../../shared/rewrite.js';
+import {thinkingPayload} from '../../shared/thinking.js';
 
 // llm.js — OpenAI 兼容客户端（fetch 流式 SSE + 渠道探活）
 const base = (ch) => ch.baseUrl.replace(/\/+$/, '');
@@ -84,6 +85,9 @@ export async function readServerSlots(ch){
 
 /** 流式补全：SSE 解析，delta 回调，返回全文 */
 export async function chatStream(ch, messages, onDelta, signal, options = {}) {
+  if(ch.purpose==='general' && ch.thinkingLevel){
+    options={...options,overrides:{...options.overrides,...thinkingPayload(ch,ch.thinkingLevel)}};
+  }
   if(!ch.members)return streamNode(ch,messages,onDelta,signal,options);
   return router.run(ch,signal,async(node,mark,output,hints)=>{
     const timeout=AbortSignal.timeout(300000);

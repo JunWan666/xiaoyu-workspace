@@ -159,3 +159,19 @@ export const segmentLevels = [5,10,15,22,30,38,46,55,65,75].map((limit,i) => {
   };
 });
 export const segmentDefault = 5;
+
+// 只在校验失败后使用保守采样，初稿及用户主动选择的自由改写仍按原档位生成。
+export function segmentParams(strength,stage){
+  const original=segmentLevels[strength-1];
+  if(stage!=='recover')return original;
+  const mild=segmentLevels[4];
+  return {...(strength<5?original:mild),repeat_penalty:1.03,presence_penalty:0.03,frequency_penalty:0.03};
+}
+
+// 自由改写只临时覆盖各项偏好，关掉之后恢复原设置。
+export function segmentChecks(values,assisted){
+  const free=values?.free===true;
+  return {free,numbers:!free && values?.numbers!==false,
+    semantic:!free && !!assisted && values?.semantic!==false,
+    ...(!free && assisted && values?.clarify===true ? {clarify:true} : {})};
+}

@@ -113,10 +113,11 @@ export const api = {
     const res = await request('/docs/' + id + '/humanize', 'POST', body, signal);
     return readStream(res,onEvent);
   },
-  async paragraphStream(id,vid,values,onPreview,signal,onSpeed) {
+  async paragraphStream(id,vid,values,onPreview,signal,onSpeed,onReview) {
     const res=await api.paragraph(id,vid,{...values,action:'suggest',stream:true},signal);
     return readStream(res,(event,data)=>{
       if(event==='preview')onPreview(data.partial);
+      if(event==='review')onReview?.(data.stage);
       if(event==='speed')onSpeed?.(data);
     });
   },

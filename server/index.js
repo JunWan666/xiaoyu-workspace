@@ -18,7 +18,8 @@ import { plainText, scoreBand, validShares } from '../shared/text.js';
 import { scan } from './core/scan.js';
 import { detectGenre, resolveWritingType } from './core/genre.js';
 import { segmentMessages } from './core/segment-rewrite.js';
-import { isRewriteChannel, segmentLevels, segmentDefault, levels, defaultLevel, compactProse, supportsOutline, batchLimit, isDeepSeek } from '../shared/rewrite.js';
+import { adviseSegments,reviewSegments,repairSegments } from './core/segment-advisor.js';
+import { isRewriteChannel, segmentLevels, segmentParams, segmentDefault, levels, defaultLevel, compactProse, supportsOutline, batchLimit, isDeepSeek, segmentChecks } from '../shared/rewrite.js';
 import { buildMessages } from './core/humanize.js';
 import { validateReport, reportRanges } from '../shared/detection-report.js';
 import { prepareReview, decideParagraph, suggestParagraph } from './core/paragraph-review.js';
@@ -58,6 +59,11 @@ function unavailable(reply,id){
   return reply.code(409).send({code:'MODEL_INACTIVE',error:'改写渠道未配置、已停用或用途不符，请在渠道管理中选择可用模型。'});
 }
 const resolveChannel=(cfg,id)=>selectGroup(cfg.channels,'rewrite',id);
+function resolveAdvisor(id,thinkingLevel){
+  const channel=typeof id==='string' && id && selectGroup(loadConfig().channels,'general',id);
+  if(!channel)throw Error('AI 辅助分段需要选择已启用的通用渠道，请在改写参数中重新选择。');
+  return {...channel,thinkingLevel};
+}
 
 // ---------- 段落级 diff（LCS） ----------
 function diffParagraphs(a, b) {
@@ -438,6 +444,7 @@ async function handleProofread(req,reply,run){
   const body=req.body||{};
   const ch=selectGroup(loadConfig().channels,'general',body.channelId);
   if(!body.channelId||!ch)return reply.code(400).send({error:'请选择已启用的通用渠道。'});
+  ch.thinkingLevel=body.thinkingLevel;
   const controller=new AbortController();
   reply.raw.once('close',()=>controller.abort());
   reply.header('cache-control','no-store');
@@ -682,12 +689,26 @@ app.post('/api/docs/:id/versions/:vid/paragraph', async (req,reply) => {
     if (!channel) return unavailable(reply,body.channelId);
     const controller = new AbortController();
     reply.raw.once('close',()=>controller.abort());
-    const suggest=(onPreview,meter)=>suggestParagraph(source,v,body,channel,controller.signal,onPreview,meter);
+    let advisor;
+    const checks=segmentChecks(body.segmentChecks,v.humanize.segmented?.assistance && body.segmentAdvisor!=null);
+    if(body.segmented!==false && checks.semantic){
+      try{advisor=resolveAdvisor(body.segmentAdvisor,body.thinkingLevel);}
+      catch(e){return reply.code(400).send({error:e.message});}
+    }
+    const suggest=(onPreview,meter,progress)=>suggestParagraph(source,v,body,channel,controller.signal,onPreview,meter,
+      advisor ? (pairs,clarify)=>{
+        progress?.();
+        return reviewSegments(advisor,pairs,controller.signal,checks.numbers,clarify);
+      } : undefined,
+      advisor && checks.clarify ? (rows,voice)=>{
+        progress?.('repair');
+        return repairSegments(advisor,rows,voice,controller.signal);
+      } : undefined);
     if(body.stream===true){
       const send=openEventStream(reply);
       const monitor=monitorOutput(send,controller.signal);
       try {
-        const candidate=await suggest(partial=>send('preview',{partial}),monitor.meter);
+        const candidate=await suggest(partial=>send('preview',{partial}),monitor.meter,stage=>send('review',{stage}));
         if(!controller.signal.aborted)send('done',{...candidate,speed:monitor.meter.summary()});
       }catch(e){
         if(!controller.signal.aborted)send('error',{message:e.message});
@@ -806,6 +827,12 @@ async function executeRewrite(doc,src,b,ch,clientSignal,open,worker){
   if (segmented && (!Number.isInteger(segmented.strength) || !segmentLevels[segmented.strength-1])) {
     throw Object.assign(Error('改写强度应为 1 到 10 的整数。'),{statusCode:400});
   }
+  // 仅创作页明确指定的通用渠道可以接收分段请求，批量任务和对外 API 不继承此偏好。
+  const advisor=open && segmented && b.segmentAdvisor!=null ? resolveAdvisor(b.segmentAdvisor,b.thinkingLevel) : null;
+  if(segmented && open){
+    segmented.checks=segmentChecks(b.segmentChecks,advisor);
+    if(segmented.checks.free)segmented.safeFallback=false;
+  }
   const outlineFirst = !html && !segmented && b.outlineFirst === true && supportsOutline(genre,b.intensity,presetId,mdMode === 'strip');
   const protect = format!=='auto' || html || !!segmented || outlineFirst || !!ranges || !!selection || mdMode !== 'strip' && (genre === 'tutorial' || gdet.genre === 'tutorial');
   if (!PRESETS.some(t => t.id === presetId)) throw Object.assign(Error('模板不存在'),{statusCode:400});
@@ -850,7 +877,7 @@ async function executeRewrite(doc,src,b,ch,clientSignal,open,worker){
         const activeSignal=partSignal ? AbortSignal.any([signal,partSignal]) : signal;
         const answer = await chatStream(ch,request,onDelta,activeSignal,{
           metrics,disableThinking,meter:monitor.meter,
-          sampling:segmented ? segmentLevels[segmented.strength-1] : null,
+          sampling:segmented ? segmentParams(segmented.strength,stage) : null,
         });
         metrics.characters = Array.from(answer).length;
         return answer;
@@ -865,6 +892,15 @@ async function executeRewrite(doc,src,b,ch,clientSignal,open,worker){
     const { full: rawText, retained, fallbackDetails = [], focus, outline, localStats, unitRanges } = protect
       ? await rewriteMarkdown(text, {
           html, format, rules, segmented, tutorial: template.id === 'tutorial', retryLight: b.retryLight === true, outlineFirst, concurrency,
+          planSegments:advisor ? async bodies=>{
+            send('progress',{stage:'segment-plan',processed:0,total:0});
+            const advice=await adviseSegments(advisor,bodies,signal,segmented.checks);
+            send('assistance',advice.summary);
+            return advice;
+          } : undefined,
+          reviewSegments:advisor && segmented.checks.semantic ? (pairs,clarify)=>reviewSegments(advisor,pairs,signal,segmented.checks.numbers,clarify) : undefined,
+          repairSegments:advisor && segmented.checks.semantic && segmented.checks.clarify
+            ? (rows,voice)=>repairSegments(advisor,rows,voice,signal) : undefined,
           signal, emit, selection, reportRanges:ranges, compact, intensity, observe: review.observe, progress: data => send('progress', data),onUnits,
           preview: open ? data => send('preview', data) : undefined,
           previewInterval:open&&segmented&&concurrency===1?32:65,
@@ -907,6 +943,7 @@ async function executeRewrite(doc,src,b,ch,clientSignal,open,worker){
           writing, extra: b.extra || '', createdAt: new Date().toISOString(), template, mode,
           ...(segmented ? {segmented:{
             strength:segmented.strength, fixedPrompt:segmented.fixedPrompt, safeFallback:segmented.safeFallback,
+            checks:segmented.checks,
             ...segmentLevels[segmented.strength-1], ...localStats,
           }} : {}),
           timing, prompt: { system: segmented ? '' : messages[0].content, instructions, stages },

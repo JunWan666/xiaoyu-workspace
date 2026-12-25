@@ -5,6 +5,7 @@ import Modal from '../Modal.vue';
 import OutputSpeed from '../OutputSpeed.vue';
 import { levels, estimateModes, greenShare, minorEditPercent } from '../../../shared/rewrite.js';
 import { api } from '../api.js';
+import {thinkingLabels} from '../../../shared/thinking.js';
 import { recordedTemplate, genreName } from '../ui.js';
 const props = defineProps({ workspace: Object, target: Object });
 defineEmits(['locate', 'close']);
@@ -15,7 +16,11 @@ const review = computed(() => h.value?.editReview);
 const requestIndex = ref(0);
 const seconds = ms => ms == null ? '—' : (ms / 1000).toFixed(2) + ' 秒';
 const timing = computed(() => h.value?.timing);
-const stageNames = { plan:'提炼事实', write:'按提纲成文', direct:'直接改写', retry:'自动补改' };
+const advisorRequests=computed(()=>{
+  const review=h.value?.segmented?.assistance?.review;
+  return 1+Number(!!review?.checked)+Number(!!review?.retry?.checked)+(review?.repair?.requests||0);
+});
+const stageNames = { plan:'提炼事实', write:'按提纲成文', direct:'直接改写', retry:'自动补改',recover:'保守补改' };
 const mode = computed(() => props.workspace.estimateMode);
 const estimates = computed(() => s.value.estimates || []);
 const cutoff = computed(() => estimateModes[mode.value].threshold);
@@ -71,6 +76,7 @@ async function rescan() {
         <template v-if="h.prompt">
           <small v-if="h.segmented">改写强度 {{ h.segmented.strength }} / 10 · {{ h.segmented.label }}<template v-if="h.segmented.safeFallback"> · 单段改动上限 {{ h.segmented.limit }}%</template></small>
           <small v-else-if="levels[h.intensity - 1]">改写程度 {{ levels[h.intensity - 1].label }} · {{ h.compact ? '中英文紧排' : '保留模型空格' }}</small>
+          <small v-if="h.segmented?.checks">{{h.segmented.checks.free?'自由改写 · ':''}}数值检查{{h.segmented.checks.numbers?'开启':'关闭'}} · AI 语义核对{{h.segmented.checks.semantic?'开启':'关闭'}}</small>
           <section class="level-report" v-if="review">
             <div class="inline"><b>{{ review.unit }}</b><span class="grow"></span><b>正文改动 {{ review.ratio == null ? '—' : review.ratio + '%' }}</b></div>
             <p>句数 {{ review.beforeCount }} → {{ review.afterCount }}<template v-if="!review.unaligned"> · {{ review.units }} 段中 {{ review.unchanged }} 段文字未改</template></p>
@@ -124,6 +130,9 @@ async function rescan() {
             </div>
           </details>
           <small v-if="h.reportScope">按原文 PDF 改写 · 绿色片段已保留，结果需单独检测</small>
+          <small v-if="h.segmented?.assistance">AI 辅助分段 · {{h.segmented.assistance.model}} · 通用渠道额外请求 {{advisorRequests}} 次 · 标记 {{h.segmented.assistance.terms.length}} 条原文表述</small>
+          <small v-if="h.segmented?.assistance?.review?.repair">通用模型兜底 {{h.segmented.assistance.review.repair.attempted}} 段 · 采用 {{h.segmented.assistance.review.repair.accepted.length}} 段</small>
+          <small v-if="h.segmented?.assistance?.thinkingLevel">通用渠道思考设置 · {{thinkingLabels[h.segmented.assistance.thinkingLevel]}}（以服务端实际执行为准）</small>
           <small v-if="h.selection">仅改选区 · 其余文字已逐字核对</small>
           <small>{{ h.mode === 'markdown' ? '分批处理 · 共 ' + h.prompt.instructions.length + ' 次请求（含重试）' : '整篇处理' }} · 温度 {{ h.temperature ?? '服务默认' }} · 输出上限 {{ h.maxTokens ?? '服务默认' }}</small>
           <details>

@@ -1,4 +1,5 @@
 import {writingOptions} from '../../shared/writing-options.js';
+import {selectedThinking} from '../../shared/thinking.js';
 import {selectGroup,creationConcurrency,rewriteAlias} from '../../shared/channels.js';
 import {migrateSegmentPreferences} from './migrateWorkspace.js';
 import {formatModes,formatRules} from '../../shared/format-options.js';
@@ -24,6 +25,11 @@ export function useWorkspace() {
   const segmentEnabled = ref(cache.segmentEnabled !== false);
   const segmentFixedPrompt = ref(cache.segmentFixedPrompt !== false);
   const segmentSafeFallback = ref(cache.segmentSafeFallback === true);
+  const segmentAssist = ref(cache.segmentAssist === true);
+  const segmentChecks=ref({free:cache.segmentChecks?.free===true,numbers:cache.segmentChecks?.numbers!==false,
+    semantic:cache.segmentChecks?.semantic!==false,clarify:cache.segmentChecks?.clarify===true});
+  const segmentChannel = ref(typeof cache.segmentChannel==='string' ? cache.segmentChannel : '');
+  const generalThinking=ref({...cache.generalThinking});
   const segmentStrength = ref(Number.isInteger(cache.segmentStrength) && segmentLevels[cache.segmentStrength-1] ? cache.segmentStrength : segmentDefault);
   const writing=ref(writingOptions(cache.writing));
   const format=ref(formatModes.some(m=>m.id===cache.format)?cache.format:'auto');
@@ -44,6 +50,7 @@ export function useWorkspace() {
   // 批量页面由 KeepAlive 保留。只共享导航和文档列表需要的状态，不占用创作页的运行锁。
   const batch=ref({running:false,submitting:false,total:0,completed:0,failed:0,currentIds:[],revision:0});
   const preview = ref(''), progress = ref(null), sourceEnd = ref(null), previewEnd = ref(null);
+  const staged = ref('');
   const cursor = computed(() => previewEnd.value ?? sourceEnd.value ?? (running.value ? progress.value?.firstOffset : null));
   const tailLength=ref(0),previewTail=ref(null);
   const paragraphRun=ref(null);
@@ -67,7 +74,7 @@ export function useWorkspace() {
   const lookup = id => versions.value.find(v => v.id === id);
   const source = computed(() => lookup(sourceId.value));
   const result = computed(() => lookup(resultId.value));
-  const output = computed(() => result.value?.text || streamed.value + preview.value);
+  const output = computed(() => result.value?.text || streamed.value + staged.value + preview.value);
   const dirty = computed(() => normalize(draft.value) !== normalize(source.value?.text));
   const report = computed(() => dirty.value ? null : source.value?.report ?? null);
   watch(() => report.value?.id, () => {
@@ -81,6 +88,7 @@ export function useWorkspace() {
   const creationSlots=computed(()=>creationConcurrency(creationLimit.value,channel.value?.slots||1));
   const inactive = computed(()=>ready.value && !channel.value);
   const generalChannels=computed(()=>channels.value.filter(c=>c.purpose==='general' && c.enabled));
+  const advisor=computed(()=>generalChannels.value.find(c=>c.id===segmentChannel.value));
   const segmented = computed(()=>segmentEnabled.value);
   const number = v => v ? 'V' + (versions.value.findIndex(x => x.id === v.id) + 1) : '';
   let controller, timer;
@@ -92,6 +100,8 @@ export function useWorkspace() {
         id: doc.value?.id, sourceId: sourceId.value, resultId: resultId.value, draft: draft.value,
         format:format.value,rules:rules.value,writing:writing.value,
         segmentEnabled:segmentEnabled.value, segmentStrength:segmentStrength.value, segmentFixedPrompt:segmentFixedPrompt.value, segmentSafeFallback:segmentSafeFallback.value,
+        segmentAssist:segmentAssist.value,segmentChannel:segmentChannel.value,segmentChecks:segmentChecks.value,
+        generalThinking:generalThinking.value,
         title: title.value, genre: genre.value, preset: preset.value, extra: extra.value,
         intensity: intensity.value, retryLight: retryLight.value, outlineFirst: outlineFirst.value,
         concurrency: concurrency.value, disableThinking: disableThinking.value,
@@ -100,7 +110,7 @@ export function useWorkspace() {
       cached.value = true;
     } catch { cached.value = false; }
   }
-  watch([draft, title, format, rules, writing, segmentStrength, segmentEnabled, segmentFixedPrompt, segmentSafeFallback, genre, preset, extra, strip, intensity, retryLight, outlineFirst, concurrency, disableThinking, sourceId, resultId], () => {
+  watch([draft, title, format, rules, writing, segmentStrength, segmentEnabled, segmentFixedPrompt, segmentSafeFallback, segmentAssist, segmentChecks, segmentChannel, generalThinking, genre, preset, extra, strip, intensity, retryLight, outlineFirst, concurrency, disableThinking, sourceId, resultId], () => {
     clearTimeout(timer);
     timer = setTimeout(persist, 250);
   });
@@ -162,7 +172,7 @@ export function useWorkspace() {
   function clearOutput() {
     speed.value=null;
     tailLength.value=0;previewTail.value=null;
-    preview.value = ''; progress.value = null; sourceEnd.value = previewEnd.value = null;
+    staged.value = preview.value = ''; progress.value = null; sourceEnd.value = previewEnd.value = null;
     streamed.value = ''; resultId.value = null; error.value = ''; info.value = null; elapsed.value = 0;
   }
   function canReplace() {
@@ -283,6 +293,11 @@ export function useWorkspace() {
       catch(e){error.value=e.message;return;}
       finally{pending.value=false;}
     }
+    const assisted=segmented.value && segmentAssist.value;
+    if(assisted && !advisor.value){
+      error.value='AI 辅助分段的通用渠道不可用，请在「规则 → 改写参数」中重新选择或关闭此功能。';
+      return;
+    }
     running.value = true;
     clearOutput();
     error.value = '';
@@ -292,18 +307,24 @@ export function useWorkspace() {
       const done = await api.humanizeStream(doc.value.id, {
         ...rewriteSettings(), versionId:src.id, genre:genre.value, selection,
         creationConcurrency:creationLimit.value,
+        segmentAdvisor:assisted ? segmentChannel.value : undefined,
+        segmentChecks:segmented.value ? segmentChecks.value : undefined,
+        thinkingLevel:assisted ? selectedThinking(advisor.value,generalThinking.value) : undefined,
         reportId: reportOnly.value ? report.value?.id : undefined,
       }, (ev, data) => {
         if (ev === 'start') info.value = data;
+        if (ev === 'assistance') info.value.assistance = data;
         if (ev === 'speed') speed.value = data;
         if (ev === 'preview') {
-          preview.value = data.partial;
+          if(data.append)staged.value+=data.partial;
+          preview.value = data.append ? '' : data.partial;
           previewEnd.value = data.sourceEnd;
           previewTail.value = data.tailStart ?? null;
         }
         // 等待补改或拆批时保留上一帧。正式整批写回时同时替换，避免滚动条复位。
         if (ev === 'progress') progress.value = data;
         if (ev === 'chunk') {
+          staged.value = '';
           streamed.value += data.delta;
           if(data.tail)tailLength.value=data.delta.length;
           else sourceEnd.value = data.sourceEnd ?? null;
@@ -319,7 +340,7 @@ export function useWorkspace() {
     } catch (e) {
       error.value = e.name === 'AbortError' ? '已停止，部分输出未保存' : e.message;
     } finally {
-      preview.value = ''; previewEnd.value = previewTail.value = null;
+      staged.value = preview.value = ''; previewEnd.value = previewTail.value = null;
       speed.value=null;
       running.value = false; controller = null;
     }
@@ -342,9 +363,17 @@ export function useWorkspace() {
       await checkModel();
       signal.throwIfAborted();
       request.channelId=channelId;
+      if(segmented.value)request.segmentChecks={...segmentChecks.value,clarify:segmentAssist.value && segmentChecks.value.clarify};
+      if(segmented.value && segmentAssist.value && !segmentChecks.value.free && segmentChecks.value.semantic && version.humanize.segmented?.assistance){
+        if(!advisor.value)throw Error('请在改写参数中重新选择通用渠道。');
+        request.segmentAdvisor=segmentChannel.value;
+        request.thinkingLevel=selectedThinking(advisor.value,generalThinking.value);
+      }
       const candidate=await api.paragraphStream(docId,version.id,request,partial=>{
         if(!signal.aborted)paragraphRun.value.partial=partial;
-      },signal,data=>{if(!signal.aborted)speed.value=data;});
+      },signal,data=>{if(!signal.aborted)speed.value=data;},stage=>{
+        if(!signal.aborted)paragraphRun.value.reviewing=stage||true;
+      });
       signal.throwIfAborted();
       if(candidate.reason || !candidate.text?.trim())throw Error(candidate.reason || '没有可用的改写内容');
       if(candidate.text===task.previous){
@@ -354,7 +383,7 @@ export function useWorkspace() {
       // 只有收到完整且校验通过的候选才提交，取消和断流不会写入临时结果。
       paragraphRun.value.partial=candidate.text;
       paragraphRun.value.saving=true;
-      const data=await api.paragraph(docId,version.id,{paragraph,lastParagraph,scope,action:'edit',text:candidate.text,parts:candidate.parts});
+      const data=await api.paragraph(docId,version.id,{paragraph,lastParagraph,scope,action:'edit',text:candidate.text,parts:candidate.parts,repaired:candidate.repaired});
       doc.value=data.doc;
       resultId.value=data.versionId;
       persist();
@@ -383,7 +412,7 @@ export function useWorkspace() {
     } finally { pending.value = false; }
   }
   function stop() { if(!paragraphRun.value?.saving)controller?.abort(); }
-  return { remoteDesk,preferences,preferencesSaved,inactive,checkModel,load,ready,generalChannels,format,rules,writing,markChanges,displayOutput, clearOutput, rewriteSettings, segmented, segmentEnabled, segmentStrength, segmentFixedPrompt, segmentSafeFallback, doc, draft, title, source, result, versions, output, dirty, report, reportOnly, readingReport, importReport, removeReport, channelId, channels, channel,
+  return { remoteDesk,preferences,preferencesSaved,inactive,checkModel,load,ready,generalChannels,generalThinking,format,rules,writing,markChanges,displayOutput, clearOutput, rewriteSettings, segmented, segmentEnabled, segmentStrength, segmentFixedPrompt, segmentSafeFallback, segmentAssist, segmentChecks, segmentChannel, advisor, doc, draft, title, source, result, versions, output, dirty, report, reportOnly, readingReport, importReport, removeReport, channelId, channels, channel,
     page, modal, genre, strip, extra, intensity, compact, retryLight, outlineFirst, concurrency, creationSlots, disableThinking, estimateMode, preset, presets, busy, pending, running, info, error, elapsed, cached, cursor, previewTail, progress,
     speed, batch, number, loadChannels, reset, openDocument, useResult, ensureSource, save, run, stop, decideParagraph, rewriteParagraph, paragraphRun, paragraphPreview };
 }

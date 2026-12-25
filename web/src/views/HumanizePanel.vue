@@ -10,6 +10,7 @@ const current=computed(()=>steps.value[strength.value-1]);
 const help=ref(false);
 function description(step){
   if(!w.segmented)return step.instruction;
+  if(w.segmentChecks.free)return '自由改写只调整生成参数，每段生成一次，不检查数值和语义。';
   const index=segmentLevels.indexOf(step);
   const text=index<3?'尽量沿用原句，轻微调整措辞。':index<6?'在保留原意的基础上，调整用词和句式。':
     '尝试更大幅度的改述。较长片段改动不足或校验失败时，可能再试一次。';
