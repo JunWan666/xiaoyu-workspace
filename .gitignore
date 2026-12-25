@@ -35,6 +35,7 @@
 /config.json
 /config.json.*
 /data/
+/models
 /.local/
 /state/
 /测试文章/
