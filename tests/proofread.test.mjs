@@ -1,13 +1,71 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {readIssues,rephraseIssue} from '../server/core/proofread.js';
-import {applyEdits,planEdits} from '../web/src/proofreadEdits.js';
+import {readIssues,rephraseIssue,proofread} from '../server/core/proofread.js';
+import {proofBatches} from '../server/core/proof-paragraphs.js';
+import {applyEdits,planEdits,rebaseIssues} from '../web/src/proofreadEdits.js';
 import {migrateWorkspace} from '../web/src/migrateWorkspace.js';
 
 function find(text,entries,source=''){
   const issues=entries.map(([quote,suggestion,originalQuote])=>({quote,suggestion,originalQuote,reason:'校对建议'}));
   return readIssues(JSON.stringify({issues}),text,source).issues;
 }
+
+test('手动编辑后保留未触及的建议，更新行号和 UTF-16 位置',()=>{
+  const before='我门出发。\n要去校队。\n还有一处，，';
+  const issues=find(before,[['我门','我们'],['校队','校对'],['，，','，']]);
+  const after=before.replace('校队','学校🙂\n排队');
+  const moved=rebaseIssues(before,after,issues);
+  assert.deepEqual(moved.map(i=>[i.quote,i.line]),[['我门',1],['，，',4]]);
+  assert.equal(moved[1].start,after.indexOf('，，'));
+  const next=after.slice('我门出发。\n'.length);
+  const remaining=rebaseIssues(after,next,moved);
+  assert.equal(remaining.length,1);
+  assert.equal(remaining[0].line,3);
+  assert.equal(applyEdits(next,remaining,[0]).draft,next.replace('，，','，'));
+  assert.equal(issues[2].line,3);
+});
+
+test('长文按完整自然段成批，Markdown 软换行、表格、列表和围栏代码不拆分',()=>{
+  const parts=['  # 标题\n\n','这是很长的一段文字，\n这里是段内换行。\n\n','|名称|内容|\n|---|---|\n|甲|乙|\n\n',
+    '- 第一项\n- 第二项\n\n','~~~js\nlet a = 1;\n\nlet b = 2;\n~~~\n\n','最后一段。'];
+  const batches=proofBatches(parts.join(''),'',true,8);
+  assert.deepEqual(batches.map(p=>p.text),parts);
+  for(const [index,batch] of batches.entries()){
+    const prefix=parts.slice(0,index).join('');
+    assert.equal(batch.offset,prefix.length);
+    assert.equal(batch.lineOffset,prefix.split('\n').length-1);
+  }
+  const text=' \n  开头\n中间一整段超过本批上限\n\n结尾。\n';
+  const original='开篇\n\n原文第二段\n末段。\n';
+  const pairs=proofBatches(text,original,false,10);
+  assert.deepEqual(pairs.map(p=>p.text),[' \n  开头\n','中间一整段超过本批上限\n\n','结尾。\n']);
+  assert.deepEqual(pairs.map(p=>p.original),['开篇\n\n','原文第二段\n','末段。\n']);
+  assert.deepEqual(proofBatches(text,'对不齐',false,10),[{text,original:'对不齐',offset:0,lineOffset:0}]);
+});
+
+test('逐批对照校对只提交两稿，通过每批的思考开关并把流式和最终建议定位到全文',async t=>{
+  const channel={baseUrl:'http://general',model:'deepseek-flash',purpose:'general',thinkingLevel:'none'};
+  const parts=['🙂'+'说明'.repeat(1200)+'配音。\n\n','第二段也有配音。'];
+  const text=parts.join(''),original=text.replaceAll('配音','字幕');
+  const calls=[],events=[];
+  t.mock.method(globalThis,'fetch',async(url,options)=>{
+    const body=JSON.parse(options.body);
+    assert.deepEqual(body.thinking,{type:'disabled'});
+    assert.match(body.messages[0].content,/完整自然段/);
+    calls.push(JSON.parse(body.messages.at(-1).content));
+    const content=JSON.stringify({issues:[{quote:'配音',originalQuote:'字幕',kind:'术语',reason:'术语改变',suggestion:'字幕'}]});
+    return new Response('data: '+JSON.stringify({choices:[{delta:{content},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n');
+  });
+  const result=await proofread(channel,{mode:'compare',text,original,markdown:true,report:{id:'pdf'}},undefined,
+    (event,data)=>events.push({event,data}));
+  assert.deepEqual(calls,parts.map(text=>({text,original:text.replace('配音','字幕')})));
+  assert.equal(result.batches,2);
+  assert.deepEqual(result.issues.map(i=>[i.start,i.line]),[[text.indexOf('配音'),1],[text.lastIndexOf('配音'),3]]);
+  assert.deepEqual(events.filter(e=>e.event==='issue').map(e=>e.data),result.issues);
+  assert.deepEqual(events.filter(e=>e.data.stage==='checking').map(e=>e.data.batch),[1,2]);
+  assert.equal(events.at(-1).data.received,result.received);
+  assert.equal(applyEdits(text,result.issues,[0,1]).draft,original);
+});
 
 test('批量采纳按初始位置替换，跳过所有重叠、已忽略、空建议和未变化片段',()=>{
   const text='🙂开头第一句。\n第二句。后面。\n忽略我。空。保留。';

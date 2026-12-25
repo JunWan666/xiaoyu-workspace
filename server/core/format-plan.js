@@ -1,18 +1,7 @@
-import {fromMarkdown} from 'mdast-util-from-markdown'
-import {gfm} from 'micromark-extension-gfm'
-import {gfmFromMarkdown} from 'mdast-util-gfm'
-import {frontmatter} from 'micromark-extension-frontmatter'
-import {frontmatterFromMarkdown} from 'mdast-util-frontmatter'
-import {math} from 'micromark-extension-math'
-import {mathFromMarkdown} from 'mdast-util-math'
-
-const parser={
-  extensions:[gfm(),math(),frontmatter(['yaml'])],
-  mdastExtensions:[gfmFromMarkdown(),mathFromMarkdown(),frontmatterFromMarkdown(['yaml'])],
-};
+import {markdownTree} from '../../shared/markdown-tree.js';
 
 export function markdownRanges(text,rules){
-  const tree=fromMarkdown(text,parser);
+  const tree=markdownTree(text);
   const spans=[];
   const add=(start,end,kind)=>{if(end>start)spans.push({start,end,kind});};
   function visit(node){

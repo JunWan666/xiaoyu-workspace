@@ -2,7 +2,7 @@
 import {ref,watch,onMounted,onUnmounted} from 'vue';
 import {sourceLayout,blockBackground,drawOverview} from '../sourceLayout.js';
 
-const props=defineProps({editor:HTMLTextAreaElement, text:String, report:Object, colors:Boolean, enabled:Boolean, fontSize:Number});
+const props=defineProps({editor:HTMLTextAreaElement, text:String, report:Object, colors:Boolean, enabled:Boolean, fontSize:Number,label:{type:String,default:'原文'}});
 const emit=defineEmits(['navigate']);
 const rail=ref(),canvas=ref(),scrollable=ref(false);
 const thumb=ref({top:0,height:0,percent:0});
@@ -127,8 +127,8 @@ defineExpose({jump});
 
 <template>
   <div v-if="scrollable" ref="rail" class="minimap" :class="{dragging}" tabindex="0" role="slider"
-    aria-orientation="vertical" aria-label="原文缩略图" aria-valuemin="0" aria-valuemax="100"
-    :aria-valuenow="thumb.percent" :aria-valuetext="'原文进度 '+thumb.percent+'%'" :title="hint"
+    aria-orientation="vertical" :aria-label="label+'缩略图'" aria-valuemin="0" aria-valuemax="100"
+    :aria-valuenow="thumb.percent" :aria-valuetext="label+'进度 '+thumb.percent+'%'" :title="hint"
     @pointerdown.prevent="pointerDown" @pointermove="pointerMove" @lostpointercapture="dragging=false"
     @pointercancel="dragging=false" @wheel="wheel" @keydown="keys">
     <canvas ref="canvas" aria-hidden="true"></canvas>

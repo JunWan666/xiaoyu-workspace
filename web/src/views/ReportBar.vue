@@ -1,14 +1,14 @@
 <script setup>
-import { ref, watch } from 'vue';
+import { ref, watch, toRef } from 'vue';
 import { ChevronDown, X } from 'lucide-vue-next';
 import { reportBand } from '../../../shared/detection-report.js';
 
-const props = defineProps({workspace:Object});
+const props = defineProps({workspace:Object,readOnly:Boolean});
 const emit = defineEmits(['jump']);
-const w = props.workspace;
+const w = toRef(props,'workspace');
 const expanded = ref(false);
 const labels = { human:'人工', suspect:'疑似 AI', ai:'AI' };
-watch(() => w.report?.id, () => { expanded.value = false; });
+watch(() => w.value.report?.id, () => { expanded.value = false; });
 </script>
 
 <template>
@@ -18,8 +18,10 @@ watch(() => w.report?.id, () => { expanded.value = false; });
         {{ w.report.segments.length }} 个片段 <ChevronDown :class="{open:expanded}" />
       </button>
       <span v-for="(label,key) in labels" :key="key" :class="key">{{ label }} {{ w.report.shares[key].toFixed(2) }}%</span>
-      <label><input type="checkbox" v-model="w.reportOnly" :disabled="w.busy">仅改黄红</label>
-      <button class="icon" title="移除报告，恢复普通改写" aria-label="移除报告" @click="w.removeReport" :disabled="w.busy"><X /></button>
+      <template v-if="!readOnly">
+        <label><input type="checkbox" v-model="w.reportOnly" :disabled="w.busy">仅改黄红</label>
+        <button class="icon" title="移除报告，恢复普通改写" aria-label="移除报告" @click="w.removeReport" :disabled="w.busy"><X /></button>
+      </template>
     </div>
     <div v-if="expanded" class="fragments" role="group" aria-label="报告片段定位">
       <button v-for="(s,i) in w.report.segments" :key="i" :class="reportBand(s.score)"

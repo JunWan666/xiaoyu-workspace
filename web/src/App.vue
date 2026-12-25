@@ -721,7 +721,7 @@ function choose(value) {
 </template>
 
 <style scoped>
-@media(max-width:1190px){.proof-shortcut{display:none}}
+.proof-shortcut{color:var(--accent);font-weight:600}
 .run-group{display:flex;align-items:stretch;flex:none}
 .run-group .run{border-radius:9px 0 0 9px;padding-inline:15px}
 .run-options{position:relative;display:flex}
@@ -776,6 +776,9 @@ function choose(value) {
   .target .pane-heading button{font-size:12px;padding-inline:3px;min-width:0}
   .target .pane-heading .icon{min-width:22px}
   .target .pane-heading .follow-action{padding-inline:5px}
+}
+@container (max-width:345px){
+  .target .pane-heading:has(.proof-shortcut) .version{display:none}
 }
 .rewrite-progress{height:3px;flex:none;background:#eaf1ef;overflow:hidden}
 .rewrite-progress div{height:100%;background:var(--accent);transition:width .12s}

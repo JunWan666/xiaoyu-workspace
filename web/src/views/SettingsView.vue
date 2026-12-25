@@ -28,7 +28,7 @@ const groups={
     ['正文显示',Type,[
       ['fontSize','正文字号','创作和校对页使用相同的字号。'],
       ['lineNumbers','显示行号','空行也计数，自动折行沿用同一行号。'],
-      ['minimap','原文缩略图（Minimap）','在创作页拖动缩略图，快速定位到长文中的某一段。'],
+      ['minimap','原文缩略图（Minimap）','在创作页或校对页拖动缩略图，快速定位到长文中的某一段。'],
     ]],
     ['改写与跟随',ArrowDownUp,[
       ['creationMode','文章创作并发',''],
@@ -133,7 +133,7 @@ function reset(){
             </div>
             <div class="mini" v-if="section==='editor'&&prefs.minimap" aria-hidden="true"><i v-for="i in 50" :key="i" :style="{width:(45+i*33%55)+'%'}"/></div>
           </div>
-          <p v-if="section==='editor'">字号和行号也会应用到文章校对。</p>
+          <p v-if="section==='editor'">字号、行号、缩略图和滚动联动也会应用到文章校对。</p>
           <p v-else>{{prefs.markChanges?'绿色为新增内容。'+(prefs.showDeletions?'红色删除线为删去的内容。':'已隐藏删去的内容。'):'净稿只显示修改后的正文。'}}</p>
           <div v-if="section==='editor'" class="capacity">
             <div>单篇创作 <b>{{w.channel&&w.segmented?w.creationSlots+' 路':w.segmented?'未配置':'五档模式'}}</b></div>

@@ -59,3 +59,19 @@ export function applyEdits(text,issues,indices){
   });
   return {draft,issues:updated};
 }
+
+// 手动输入只取消实际碰到的建议。其余位置按编辑前后的公共前后缀平移。
+export function rebaseIssues(before,after,issues){
+  if(before===after)return issues;
+  let start=0,end=before.length,tail=after.length;
+  while(start<end&&start<tail&&before[start]===after[start])start++;
+  while(end>start&&tail>start&&before[end-1]===after[tail-1]){end--;tail--;}
+  const shift=tail-end;
+  const lineDelta=after.slice(start,tail).split('\n').length-before.slice(start,end).split('\n').length;
+  return issues.flatMap(item=>{
+    if(item.done||item.end<=start)return [item];
+    if(item.start<end)return [];
+    const moved={...item,start:item.start+shift,end:item.end+shift,line:item.line+lineDelta};
+    return after.slice(moved.start,moved.end)===item.quote?[moved]:[];
+  });
+}

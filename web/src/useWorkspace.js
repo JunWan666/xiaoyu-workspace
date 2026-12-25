@@ -77,6 +77,9 @@ export function useWorkspace() {
   const output = computed(() => result.value?.text || streamed.value + staged.value + preview.value);
   const dirty = computed(() => normalize(draft.value) !== normalize(source.value?.text));
   const report = computed(() => dirty.value ? null : source.value?.report ?? null);
+  // PDF 只在当前浏览器会话中供校对页下载，不写入草稿、文档或模型请求。
+  const localPdf=ref(null);
+  const reportFile=computed(()=>localPdf.value?.id===report.value?.id ? localPdf.value?.file : null);
   watch(() => report.value?.id, () => {
     reportOnly.value = true;
     if (report.value) strip.value = false;
@@ -251,6 +254,7 @@ export function useWorkspace() {
       const src = await ensureSource();
       const data = await api.report(doc.value.id, src.id, parsed.segments);
       src.report = data.report;
+      localPdf.value={id:data.report.id,file};
       reportOnly.value = true;
       strip.value = false;
       error.value = '';
@@ -266,6 +270,7 @@ export function useWorkspace() {
       const src = source.value;
       await api.report(doc.value.id, src.id, null);
       delete src.report;
+      localPdf.value=null;
       notify('已移除报告，恢复普通改写');
     } catch (e) { notify(e.message, true); }
     finally { pending.value = false; }
@@ -413,6 +418,6 @@ export function useWorkspace() {
   }
   function stop() { if(!paragraphRun.value?.saving)controller?.abort(); }
   return { remoteDesk,preferences,preferencesSaved,inactive,checkModel,load,ready,generalChannels,generalThinking,format,rules,writing,markChanges,displayOutput, clearOutput, rewriteSettings, segmented, segmentEnabled, segmentStrength, segmentFixedPrompt, segmentSafeFallback, segmentAssist, segmentChecks, segmentChannel, advisor, doc, draft, title, source, result, versions, output, dirty, report, reportOnly, readingReport, importReport, removeReport, channelId, channels, channel,
-    page, modal, genre, strip, extra, intensity, compact, retryLight, outlineFirst, concurrency, creationSlots, disableThinking, estimateMode, preset, presets, busy, pending, running, info, error, elapsed, cached, cursor, previewTail, progress,
+    page, modal, genre, strip, extra, intensity, compact, retryLight, outlineFirst, concurrency, creationSlots, disableThinking, estimateMode, preset, presets, busy, pending, running, info, error, elapsed, cached, cursor, previewTail, progress,reportFile,
     speed, batch, number, loadChannels, reset, openDocument, useResult, ensureSource, save, run, stop, decideParagraph, rewriteParagraph, paragraphRun, paragraphPreview };
 }

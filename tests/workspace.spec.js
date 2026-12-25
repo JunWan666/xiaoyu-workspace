@@ -190,7 +190,7 @@ test.beforeAll(async () => {
   await once(mock, 'listening');
   const baseUrl = 'http://127.0.0.1:' + mock.address().port;
   writeFileSync(join(home,'config.json'),JSON.stringify({ channels:[{ name:'测试渠道', model:'mock-segmented-alias',purpose:'rewrite',maxConcurrency:4, baseUrl, id:'local', isDefault:true }] }));
-  server = spawn(process.execPath, ['server/index.js'], { windowsHide:true, env:{...process.env, XIAOYU_HOME:home, XIAOYU_API_KEY:'', XIAOYU_LAN_CODE:'', XIAOYU_TRUST_LAN:'', XIAOYU_SETUP_CODE:'', XIAOYU_PUBLIC_URL:'', PORT:'0', HOST:'127.0.0.1'} });
+  server = spawn(process.execPath, ['server/index.js'], { windowsHide:true, env:{...process.env, XIAOYU_HOME:home, XIAOYU_API_KEY:'', XIAOYU_LAN_CODE:'', XIAOYU_TRUST_LAN:'', XIAOYU_SETUP_CODE:'', XIAOYU_PUBLIC_URL:'', PORT:process.env.XIAOYU_TEST_PORT||'0', HOST:'127.0.0.1'} });
   server.stderr.on('data', d => console.error(String(d)));
   const [line] = await Promise.race([once(server.stdout,'data'),once(server,'exit').then(()=>{throw Error('测试服务启动失败，请先释放 5678。')})]);
   origin = String(line).trim().split(' ').at(-1).replace('localhost','127.0.0.1');
@@ -2079,7 +2079,7 @@ test('历史多选仅处理当前搜索结果，打包最新版、取消和确�
 
 test('主导航直接切换页面，保留工作区和批量列表，不重复标题和编辑器操作',async({page})=>{
   const button=name=>page.getByRole('button',{name,exact:true});
-  const left=page.getByRole('textbox',{name:'原文'});
+  const left=page.getByRole('textbox',{name:'原文',exact:true});
   const draft=Array.from({length:80},(_,n)=>'这是需要保留的第'+n+'段。').join('\n\n');
   await left.fill(draft);
   await left.evaluate(el=>el.scrollTop=560);
@@ -2093,6 +2093,12 @@ test('主导航直接切换页面，保留工作区和批量列表，不重复�
     await expect(button('双栏联动')).toHaveCount(0);
     await expect(button('新建文档')).toHaveCount(0);
     await expect(left).toHaveCount(0);
+    if(name==='文章校对'){
+      const copy=main.getByRole('textbox',{name:'校对原文',exact:true});
+      await expect(copy).toHaveValue(draft);
+      await expect(copy).toHaveJSProperty('readOnly',true);
+      await expect(main.getByRole('slider',{name:'待校对稿缩略图'})).toBeVisible();
+    }
     if(name==='批量改写')await main.getByLabel('批量选择文件').setInputFiles({name:'保留队列.md',mimeType:'text/plain',buffer:Buffer.from('一篇文章')});
     for(const width of [1440,390,320]){
       await page.setViewportSize({width,height:780});
@@ -3098,6 +3104,173 @@ test('多机改写共用并发，使用部署别名并保留重写顺序和单�
   }finally{await request.delete(endpoint+'/'+extra.id);}
 });
 
+const mockPreviewImage={contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="960" height="360"><rect width="960" height="360" fill="#e3f3f0"/></svg>'};
+
+test('校对预览自动显示图床图片，支持引用、隐藏、重试和实时换图',async({page})=>{
+  const btn=name=>page.getByRole('button',{name,exact:true});
+  const requests=[];
+  await page.route('https://pictures.example/**',route=>{
+    const req=route.request();
+    const path=new URL(req.url()).pathname;
+    requests.push({path,referer:req.headers().referer});
+    if(path==='/retry.png'&&requests.filter(r=>r.path===path).length===1)return route.fulfill({status:503,body:'unavailable'});
+    return route.fulfill(mockPreviewImage);
+  });
+  await btn('文章校对').click();
+  const draft=page.getByRole('textbox',{name:'待校对稿',exact:true});
+  const text='![安装](https://pictures.example/intro.png)\n\n![设置][setting]\n\n[setting]: https://pictures.example/retry.png\n\n![非法](javascript:alert(1))\n\n'+'下文。\n\n'.repeat(40);
+  await draft.fill(text);
+  // 粘贴后光标在文末，先回到含图片的段落再验证浏览器的按需加载。
+  await draft.press('Control+Home');
+  expect(requests).toHaveLength(0);
+  await btn('预览').click();
+  const view=page.getByLabel('Markdown 预览正文');
+  const img=view.getByRole('img',{name:'安装'});
+  await expect.poll(()=>img.evaluate(el=>el.naturalWidth)).toBe(960);
+  expect(await img.evaluate(el=>el.width<=el.parentElement.clientWidth)).toBe(true);
+  await expect(view).toContainText('图片加载失败 · 设置');
+  await btn('重试').click();
+  await expect.poll(()=>view.getByRole('img',{name:'设置'}).evaluate(el=>el.naturalWidth)).toBe(960);
+  await expect(view.locator('img')).toHaveCount(2);
+  expect(requests.every(r=>!r.referer)).toBe(true);
+  await view.evaluate(el=>el.scrollTop=el.scrollHeight);
+  await expect(btn('隐藏图片')).toBeInViewport();
+  await btn('隐藏图片').click();
+  await expect(view.locator('img')).toHaveCount(0);
+  await draft.fill(text.replace('intro.png','new.png'));
+  await expect(view.locator('.image-label').first()).toHaveAttribute('title',/new\.png$/);
+  expect(requests.some(r=>r.path==='/new.png')).toBe(false);
+  await draft.press('Control+Home');
+  await btn('显示图片').click();
+  await expect(img).toHaveAttribute('src',/new\.png$/);
+  await expect.poll(()=>img.evaluate(el=>el.naturalWidth)).toBe(960);
+  await draft.fill(text.replace('intro.png','latest.png'));
+  await draft.press('Control+Home');
+  await expect(img).toHaveAttribute('src',/latest\.png$/);
+  await expect.poll(()=>img.evaluate(el=>el.naturalWidth)).toBe(960);
+});
+
+test('文章校对从创作页带入 Markdown 和朱雀报告，双栏联动与可选实时预览',async({page},testInfo)=>{
+  test.skip(!existsSync(localMarkdown)||!existsSync(samplePdf),'使用本地提供的检测样本');
+  const btn=name=>page.getByRole('button',{name,exact:true});
+  const source=readFileSync(sampleMarkdown,'utf8').replace(/^\uFEFF/,'').replace(/\r\n?/g,'\n');
+  const file=page.locator('input[type=file]');
+  await file.setInputFiles(sampleMarkdown);
+  await file.setInputFiles(samplePdf);
+  await expect(page.locator('.report-bar')).toContainText('10 个片段');
+  await page.locator('button.run').click();
+  await btn('校对').click({timeout:15000});
+  const proof=page.getByRole('main',{name:'文章校对'});
+  const ref=proof.getByLabel('校对原文',{exact:true}),draft=proof.getByLabel('待校对稿',{exact:true});
+  await expect(proof.locator('.paper')).toHaveCount(2);
+  await expect(proof.locator('.findings')).toHaveCount(0);
+  await expect(proof.locator('.report-bar')).toContainText('10 个片段');
+  await expect(ref).toHaveValue(source);
+  await expect(ref).toHaveCSS('background-image',/url\(/);
+  const [download]=await Promise.all([page.waitForEvent('download'),btn('下载朱雀 PDF').click()]);
+  expect(readFileSync(await download.path()).equals(readFileSync(samplePdf))).toBe(true);
+  const map=proof.getByRole('slider',{name:'原文缩略图'});
+  await expect(proof.getByRole('slider',{name:'待校对稿缩略图'})).toBeVisible();
+  await map.press('End');
+  await expect.poll(()=>draft.evaluate(el=>el.scrollHeight-el.scrollTop-el.clientHeight)).toBeLessThan(2);
+  await map.press('Home');
+  await expect.poll(()=>draft.evaluate(el=>el.scrollTop)).toBeLessThan(2);
+  await page.route('https://**/*',route=>route.fulfill(mockPreviewImage));
+  await btn('预览').click();
+  const view=proof.getByLabel('Markdown 预览正文');
+  await expect(view.locator('h1').first()).toContainText('Bili2Text');
+  await expect.poll(()=>view.locator('img').first().evaluate(el=>el.naturalWidth)).toBe(960);
+  await expect(proof.locator('.paper')).toHaveCount(3);
+  await page.setViewportSize({width:1850,height:924});
+  await expect.poll(()=>proof.locator('.layout').evaluate(el=>innerHeight-el.getBoundingClientRect().bottom)).toBeLessThan(30);
+  await expect.poll(()=>proof.locator('.paper').evaluateAll(rows=>rows.every(el=>el.offsetTop===rows[0].offsetTop))).toBe(true);
+  await page.screenshot({path:testInfo.outputPath('proof-three.png')});
+  await map.press('End');
+  await expect.poll(()=>view.evaluate(el=>el.scrollHeight-el.scrollTop-el.clientHeight)).toBeLessThan(2);
+  await map.press('Home');
+  await expect.poll(()=>view.evaluate(el=>el.scrollTop)).toBeLessThan(2);
+  await proof.locator('.report-bar .expand').click();
+  await proof.locator('.fragments button').last().click();
+  await expect.poll(()=>ref.evaluate(el=>el.scrollTop)).toBeGreaterThan(0);
+  await proof.locator('.report-bar .expand').click();
+  await draft.fill('# 实时标题\n\n**加粗**\n\n|列|\n|---|\n|值|\n\n<img src=x onerror=alert(1)>\n\n[无效链接](javascript:alert(1))');
+  await expect(view.locator('h1')).toHaveText('实时标题');
+  await expect(view.locator('strong')).toHaveText('加粗');
+  await expect(view.locator('td')).toHaveText('值');
+  await expect(view.locator('img,script,a[href^="javascript"]')).toHaveCount(0);
+  await expect(proof.locator('.report-bar')).toBeVisible();
+  await ref.fill('另一篇原文。');
+  await expect(proof.locator('.report-bar')).toHaveCount(0);
+  await expect(ref).toHaveCSS('background-image','none');
+  await ref.fill(source);
+  await expect(proof.locator('.report-bar')).toBeVisible();
+  await btn('关闭预览').click();
+  await expect(proof.locator('.paper')).toHaveCount(2);
+  await btn('返回创作').click();
+  await expect(page.getByRole('textbox',{name:'原文',exact:true})).toHaveValue(source);
+  await page.setViewportSize({width:390,height:820});
+  await btn('校对').click();
+  await expect(draft).toHaveValue(/^# 实时标题/);
+  await expect(btn('下载朱雀 PDF')).toBeVisible();
+  await page.setViewportSize({width:1280,height:800});
+  await page.reload();
+  await btn('文章校对').click();
+  await expect(proof.locator('.report-bar')).toContainText('10 个片段');
+  await expect(btn('下载朱雀 PDF')).toHaveCount(0);
+  await expect(proof.locator('.original header')).toContainText('朱雀报告');
+});
+
+test('校对下划线可悬停、点击和键盘切换，手改后其余建议位置随文字移动',async({page,request},testInfo)=>{
+  const c=await (await request.post(origin+'/api/channels',{data:{name:'行内建议',model:'mock-editor',purpose:'general',baseUrl:'http://127.0.0.1:'+mock.address().port+'/catalog'}})).json();
+  const btn=name=>page.getByRole('button',{name,exact:true});
+  try{
+    await page.reload();await btn('文章校对').click();await btn('文字校对').click();
+    const input=page.getByRole('textbox',{name:'待校对稿',exact:true}),effort=page.getByLabel('思考级别');
+    await effort.selectOption('none');
+    await expect(effort).toHaveValue('none');
+    const text='我门今天出门。\n\n下雨了，，在在车站碰头。';
+    await input.fill(text);await btn('预览').click();await btn('开始校对').click();
+    const marks=page.locator('.proof-ink .underline'),pop=page.getByRole('article',{name:'校对建议'});
+    await expect(marks).toHaveCount(3);
+    expect(lastCall.reasoning_effort).toBe('none');
+    await expect(pop).toBeVisible();
+    await btn('关闭建议').click();
+    const point=async i=>{const b=await marks.nth(i).boundingBox();return [b.x+b.width/2,b.y+b.height/2];};
+    await page.mouse.move(...await point(1));await expect(pop.locator('del')).toHaveText('，，');
+    await pop.getByRole('button',{name:'采用建议'}).hover();
+    await expect(pop).toBeVisible();
+    await page.mouse.click(...await point(1));
+    await expect(pop).toBeVisible();
+    await page.keyboard.press('Escape');await expect(pop).toHaveCount(0);
+    await input.fill('请看下文。\n'+text);await expect(marks).toHaveCount(3);
+    await input.press('F8');await expect(pop.locator('del')).toHaveText('我门');
+    await expect(btn('第 2 行')).toBeVisible();
+    await btn('下一条建议').click();await expect(pop.locator('del')).toHaveText('，，');
+    await btn('采用建议').click();
+    await expect(input).toHaveValue('请看下文。\n'+text.replace('，，','，'));
+    await expect(page.locator('.md-preview')).toContainText('下雨了，在在');
+    await expect(marks).toHaveCount(2);
+    await page.mouse.click(...await point(1));await expect(pop.locator('del')).toHaveText('在在');
+    await page.screenshot({path:testInfo.outputPath('proof-inline.png')});
+    await btn('忽略').click();await expect(marks).toHaveCount(1);
+    await btn('撤销').click();await expect(marks).toHaveCount(2);
+    const long='我门今天出门。\n\n'+'这是用来检查长文中的建议位置的一整段。\n\n'.repeat(100)+'下雨了，，在在车站碰头。';
+    await input.fill(long);
+    await btn('开始校对').click();
+    await expect(pop.locator('del')).toHaveText('我门');
+    await expect(marks).toHaveCount(1);
+    await input.press('Shift+F8');
+    await expect(pop.locator('del')).toHaveText('在在');
+    await expect(pop).toBeVisible();
+    await expect(btn('第 203 行')).toBeVisible();
+    await expect(marks).toHaveCount(2);
+    await page.setViewportSize({width:1080,height:700});
+    await expect(pop).toBeVisible();
+    await btn('采用建议').click();
+    await expect(input).toHaveValue(long.replace('在在','在'));
+  }finally{await request.delete(origin+'/api/channels/'+c.id);}
+});
+
 test('校对可一键采纳、撤销及清空换稿，换个说法需确认，失败或停止保留建议',async({page,request},testInfo)=>{
   const c=await (await request.post(origin+'/api/channels',{data:{name:'编辑助手',model:'mock-editor',purpose:'general',
     baseUrl:'http://127.0.0.1:'+mock.address().port+'/catalog',maxConcurrency:1}})).json();
@@ -3210,6 +3383,9 @@ test('校对页文字折行、空行和设置切换后，行号仍对齐原稿',
   const button=name=>page.getByRole('button',{name,exact:true});
   await button('文章校对').click();
   const proof=page.getByRole('main',{name:'文章校对'});
+  await expect(button('原文对照')).toHaveAttribute('aria-pressed','true');
+  await expect(proof.locator('.paper')).toHaveCount(2);
+  await button('文字校对').click();
   await expect(proof).toContainText('错别字');
   await expect(proof).toContainText('搭配不当');
   const editor=page.getByRole('textbox',{name:'待校对稿',exact:true});
